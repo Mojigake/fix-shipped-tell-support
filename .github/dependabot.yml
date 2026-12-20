@@ -4,6 +4,13 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # Version 3 of the toolkit cannot be bundled into the single-file runtime this action ships.
+      - dependency-name: "@actions/core"
+        update-types: ["version-update:semver-major"]
+      # The action runs on Node 24. Newer type definitions would allow code it cannot run.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
