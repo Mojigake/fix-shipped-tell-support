@@ -5,11 +5,11 @@ A GitHub Action for teams whose engineering work is tracked in Zendesk tickets. 
 - **Pull request merged:** `Fix merged in acme/api#123 (https://github.com/acme/api/pull/123). Let the customer know.`
 - **Release published:** `Fix released in v1.2.0 (https://github.com/acme/api/releases/tag/v1.2.0). Let the customer know.`
 
-It can also tag the ticket (`fix-shipped` by default) and post one Slack message per run listing the tickets and the links. It never writes a public reply, and its logs never contain your Zendesk token or the contents of a ticket.
+It can also tag the ticket (`fix-shipped` by default) and post one Slack message per run listing the tickets and the links. It never writes a public reply, and its logs never contain your Zendesk credentials or the contents of a ticket.
 
 ## Quick start
 
-About two minutes.
+About two minutes, once you have an OAuth client from Zendesk.
 
 **1. Add the workflow.** In the repository that ships the fixes, create `.github/workflows/fix-shipped.yml`:
 
@@ -35,24 +35,39 @@ jobs:
       - uses: Mojigake/fix-shipped-tell-support@v1
         with:
           zendesk_subdomain: ${{ secrets.ZENDESK_SUBDOMAIN }}
-          zendesk_email: ${{ secrets.ZENDESK_EMAIL }}
-          zendesk_api_token: ${{ secrets.ZENDESK_API_TOKEN }}
+          zendesk_client_id: ${{ secrets.ZENDESK_CLIENT_ID }}
+          zendesk_client_secret: ${{ secrets.ZENDESK_CLIENT_SECRET }}
           # Optional:
           # slack_webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
           # dry_run: true
 ```
 
-**2. Add three repository secrets** under *Settings → Secrets and variables → Actions*.
+**2. Create an OAuth client in Zendesk.** In Zendesk, open *Admin Center → Apps and integrations → APIs → OAuth clients* and click **Add OAuth client**. Give it a name such as `fix-shipped`, set the client kind to **Confidential**, and save. Zendesk shows an **Identifier** and a **Secret**. Copy both; the secret is shown only once.
+
+**3. Add three repository secrets** under *Settings → Secrets and variables → Actions*.
 
 | Secret | Value |
 | --- | --- |
 | `ZENDESK_SUBDOMAIN` | `acme`, for `acme.zendesk.com` |
-| `ZENDESK_EMAIL` | The email address of an agent or an admin |
-| `ZENDESK_API_TOKEN` | An API token for that person: in Zendesk, *Admin Center → Apps and integrations → APIs → Zendesk API → Add API token* |
+| `ZENDESK_CLIENT_ID` | The OAuth client's Identifier |
+| `ZENDESK_CLIENT_SECRET` | The OAuth client's Secret |
 
-**3. Merge a pull request that mentions a ticket**, for example `Fix login loop ZD-12345`. The note appears on ticket 12345 a few seconds later.
+**4. Merge a pull request that mentions a ticket**, for example `Fix login loop ZD-12345`. The note appears on ticket 12345 a few seconds later.
 
 To watch it first, set `dry_run: true`. The run then prints the notes it would add and contacts neither Zendesk nor Slack, so a dry run needs no Zendesk settings.
+
+## Signing in to Zendesk
+
+Zendesk is removing API tokens: new accounts cannot create them, and all of them stop working on April 30, 2027. The action therefore signs in with an **OAuth client**, as described above. It asks Zendesk for a short-lived access token once per run, with the scopes `tickets:read` and `tickets:write`, and for nothing else. Notes and tags are attributed to the Zendesk admin who created the client, so a dedicated service account is a good owner. See Zendesk's [guide to moving from API tokens to OAuth](https://developer.zendesk.com/documentation/authentication/oauth-migration).
+
+**Accounts that already have an API token** can keep using it until Zendesk turns tokens off. Leave out the two client inputs and add these instead:
+
+```yaml
+          zendesk_email: ${{ secrets.ZENDESK_EMAIL }}
+          zendesk_api_token: ${{ secrets.ZENDESK_API_TOKEN }}
+```
+
+When both ways are given, the OAuth client is used.
 
 ## Which references it finds
 
@@ -76,16 +91,20 @@ The pattern replaces the default, it does not add to it. One run updates at most
 
 ## Inputs
 
-| Input | Required | Description |
-| --- | --- | --- |
-| `zendesk_subdomain` | Yes | The part before `.zendesk.com`. |
-| `zendesk_email` | Yes | The email address of an agent or an admin. |
-| `zendesk_api_token` | Yes | The Zendesk API token that belongs to that address. Pass it from a secret. |
-| `slack_webhook_url` | No | A Slack incoming webhook. When set, one message per run lists the tickets and the links. |
-| `tag` | No | Tag to add to each ticket. Default: `fix-shipped`. Leave it empty to add no tag. |
-| `dry_run` | No | `true` prints the notes without calling Zendesk or Slack. Default: `false`. |
-| `ticket_pattern` | No | A regular expression that replaces the default ways of writing a ticket. |
-| `github_token` | No | Used to read the commit messages. The workflow's own token is enough. |
+| Input | Description |
+| --- | --- |
+| `zendesk_subdomain` | **Required.** The part before `.zendesk.com`. |
+| `zendesk_client_id` | The Identifier of a confidential OAuth client. Recommended. |
+| `zendesk_client_secret` | The Secret of that OAuth client. Pass it from a secret. |
+| `zendesk_email` | Only for an API token: the email address of an agent or an admin. |
+| `zendesk_api_token` | Only for an API token: the token for that address. Pass it from a secret. |
+| `slack_webhook_url` | Optional. A Slack incoming webhook. When set, one message per run lists the tickets and the links. |
+| `tag` | Optional. Tag to add to each ticket. Default: `fix-shipped`. Leave it empty to add no tag. |
+| `dry_run` | Optional. `true` prints the notes without calling Zendesk or Slack. Default: `false`. |
+| `ticket_pattern` | Optional. A regular expression that replaces the default ways of writing a ticket. |
+| `github_token` | Optional. Used to read the commit messages. The workflow's own token is enough. |
+
+A real run needs the subdomain and one complete way of signing in. If either is missing, the run stops before it contacts anyone and says what to add.
 
 ## Output
 
@@ -112,7 +131,7 @@ Each ticket number links to the ticket, and the pull request or release links to
 ## What it will not do
 
 - **Write a public reply.** Every note is sent as internal. There is no input that can change that.
-- **Log secrets or ticket contents.** The token and the webhook address are masked in the log. The log names ticket numbers and the text of the note it added, and nothing else from the ticket. The pull request's text and commit messages are read and not logged.
+- **Log credentials or ticket contents.** The client secret, the token and the webhook address are masked in the log. The log names ticket numbers and the text of the note it added, and nothing else from the ticket. The pull request's text and commit messages are read and not logged.
 - **Run on someone else's pull request.** GitHub does not pass secrets to `pull_request` runs from forks. Use the action in the repository that ships the fixes.
 
 ## Development

@@ -5,7 +5,9 @@ import { FetchLike, Sleep, TransportError } from "./http";
 import { ShippedChange, describeChange, noteKey, noteText } from "./notes";
 import { buildSlackMessage, postSlackMessage, validateSlackWebhook } from "./slack";
 import { compileTicketPattern, findTicketIds } from "./tickets";
-import { ZendeskError, ZendeskConfigError, createZendesk } from "./zendesk";
+import { Zendesk, ZendeskCredentials, ZendeskError, ZendeskConfigError, createZendesk } from "./zendesk";
+
+type ZendeskInterface = Zendesk;
 
 export const MAX_TICKETS_PER_RUN = 50;
 
@@ -20,6 +22,8 @@ export class ActionError extends Error {
 export interface RunInputs {
   githubToken: string;
   zendeskSubdomain: string;
+  zendeskClientId: string;
+  zendeskClientSecret: string;
   zendeskEmail: string;
   zendeskApiToken: string;
   slackWebhookUrl: string;
@@ -45,6 +49,8 @@ export interface RunContext {
   apiUrl: string;
   log: RunLogger;
   setOutput(name: string, value: string): void;
+  /** Keeps a value out of the log. */
+  mask(value: string): void;
   fetchImpl: FetchLike;
   sleep: Sleep;
 }
@@ -117,6 +123,48 @@ function describe(message: unknown): string {
   return message instanceof Error ? message.message : "The request did not complete.";
 }
 
+interface Services {
+  /** Null in a dry run. */
+  zendesk: ZendeskInterface | null;
+  slackWebhook: string;
+}
+
+/** Checks the settings and builds what the run needs. Throws before any request is made when something is missing. */
+function prepareServices(inputs: RunInputs, context: RunContext): Services {
+  const slackWebhook = inputs.slackWebhookUrl.trim();
+  if (slackWebhook) validateSlackWebhook(slackWebhook);
+  if (inputs.dryRun) return { zendesk: null, slackWebhook };
+
+  if (!inputs.zendeskSubdomain.trim()) {
+    throw new ActionError("zendesk_subdomain is required unless dry_run is true.");
+  }
+  const oauthClient =
+    inputs.zendeskClientId.trim() && inputs.zendeskClientSecret.trim()
+      ? { kind: "oauth" as const, clientId: inputs.zendeskClientId.trim(), clientSecret: inputs.zendeskClientSecret.trim() }
+      : null;
+  const apiToken =
+    inputs.zendeskEmail.trim() && inputs.zendeskApiToken.trim()
+      ? { kind: "token" as const, email: inputs.zendeskEmail.trim(), token: inputs.zendeskApiToken.trim() }
+      : null;
+  // The OAuth client wins when both ways of signing in are given, because it is the one that lasts.
+  const credentials: ZendeskCredentials | null = oauthClient ?? apiToken;
+  if (!credentials) {
+    throw new ActionError(
+      "Sign in to Zendesk with zendesk_client_id and zendesk_client_secret, or with zendesk_email and zendesk_api_token, unless dry_run is true.",
+    );
+  }
+  return {
+    zendesk: createZendesk({
+      subdomain: inputs.zendeskSubdomain,
+      credentials,
+      fetchImpl: context.fetchImpl,
+      sleep: context.sleep,
+      onAccessToken: context.mask,
+    }),
+    slackWebhook,
+  };
+}
+
 export async function run(inputs: RunInputs, event: RunEvent, context: RunContext): Promise<void> {
   const { log } = context;
   const data = readEvent(event, context.repository);
@@ -129,17 +177,8 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
   log.info(`Reading ${describeChange(change)} in ${context.repository} for ticket references.`);
 
   const pattern = compileTicketPattern(inputs.ticketPattern);
-
-  const missing = [
-    !inputs.zendeskSubdomain.trim() && "zendesk_subdomain",
-    !inputs.zendeskEmail.trim() && "zendesk_email",
-    !inputs.zendeskApiToken.trim() && "zendesk_api_token",
-  ].filter((name): name is string => name !== false);
-  if (missing.length > 0 && !inputs.dryRun) {
-    throw new ActionError(
-      `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} required unless dry_run is true.`,
-    );
-  }
+  // Everything that can be wrong with the settings is found before the first request goes out.
+  const { zendesk, slackWebhook } = prepareServices(inputs, context);
 
   if (data.pullNumber !== undefined) {
     const commits = await listCommitMessages({
@@ -175,19 +214,6 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
       `${ticketIds.length} tickets exceed the limit of ${MAX_TICKETS_PER_RUN} per run. Narrow ticket_pattern so that it matches fewer things.`,
     );
   }
-
-  // Everything that can be wrong with the settings is found before the first request goes out.
-  const slackWebhook = inputs.slackWebhookUrl.trim();
-  if (slackWebhook) validateSlackWebhook(slackWebhook);
-  const zendesk = inputs.dryRun
-    ? null
-    : createZendesk({
-        subdomain: inputs.zendeskSubdomain,
-        email: inputs.zendeskEmail,
-        token: inputs.zendeskApiToken,
-        fetchImpl: context.fetchImpl,
-        sleep: context.sleep,
-      });
 
   const note = noteText(change);
   const key = noteKey(change);

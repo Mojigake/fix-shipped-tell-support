@@ -54,6 +54,8 @@ test("the action metadata matches the inputs the code reads", () => {
   for (const input of [
     "github_token",
     "zendesk_subdomain",
+    "zendesk_client_id",
+    "zendesk_client_secret",
     "zendesk_email",
     "zendesk_api_token",
     "slack_webhook_url",

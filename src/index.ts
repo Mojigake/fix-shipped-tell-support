@@ -9,24 +9,15 @@ function parseDryRun(value: string): boolean {
   throw new Error('dry_run must be "true" or "false".');
 }
 
-/** Everything typed into the workflow's with: block that must never appear in the log. */
-function secretsToMask(inputs: ReturnType<typeof readInputs>): string[] {
-  const masked = [inputs.zendeskApiToken, inputs.slackWebhookUrl].filter((value) => value.trim());
-  if (inputs.zendeskApiToken) {
-    masked.push(
-      Buffer.from(`${inputs.zendeskEmail}/token:${inputs.zendeskApiToken}`).toString("base64"),
-    );
-  }
-  return masked;
-}
-
 function readInputs() {
   return {
     githubToken: core.getInput("github_token"),
     zendeskSubdomain: core.getInput("zendesk_subdomain"),
+    zendeskClientId: core.getInput("zendesk_client_id"),
+    zendeskClientSecret: core.getInput("zendesk_client_secret"),
     zendeskEmail: core.getInput("zendesk_email"),
-    zendeskApiToken: core.getInput("zendesk_api_token", { trimWhitespace: false }),
-    slackWebhookUrl: core.getInput("slack_webhook_url", { trimWhitespace: false }),
+    zendeskApiToken: core.getInput("zendesk_api_token"),
+    slackWebhookUrl: core.getInput("slack_webhook_url"),
     tag: core.getInput("tag"),
     dryRun: parseDryRun(core.getInput("dry_run")),
     ticketPattern: core.getInput("ticket_pattern"),
@@ -39,7 +30,14 @@ async function main(): Promise<void> {
     throw new Error("GITHUB_EVENT_PATH is not set. This action only runs inside GitHub Actions.");
   }
   const inputs = readInputs();
-  for (const secret of secretsToMask(inputs)) core.setSecret(secret);
+  for (const secret of [inputs.zendeskClientSecret, inputs.zendeskApiToken, inputs.slackWebhookUrl]) {
+    if (secret.trim()) core.setSecret(secret);
+  }
+  if (inputs.zendeskApiToken && inputs.zendeskEmail) {
+    core.setSecret(
+      Buffer.from(`${inputs.zendeskEmail.trim()}/token:${inputs.zendeskApiToken.trim()}`).toString("base64"),
+    );
+  }
 
   const payload: unknown = JSON.parse(readFileSync(eventPath, "utf8"));
   const repository =
@@ -54,6 +52,7 @@ async function main(): Promise<void> {
     apiUrl: process.env.GITHUB_API_URL ?? "https://api.github.com",
     log: { info: core.info, warn: core.warning, error: core.error },
     setOutput: core.setOutput,
+    mask: core.setSecret,
     fetchImpl: (url, init) => fetch(url, init),
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
   });

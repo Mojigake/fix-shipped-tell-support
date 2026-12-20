@@ -171,21 +171,15 @@ function parseDryRun(value) {
         return false;
     throw new Error('dry_run must be "true" or "false".');
 }
-/** Everything typed into the workflow's with: block that must never appear in the log. */
-function secretsToMask(inputs) {
-    const masked = [inputs.zendeskApiToken, inputs.slackWebhookUrl].filter((value) => value.trim());
-    if (inputs.zendeskApiToken) {
-        masked.push(Buffer.from(`${inputs.zendeskEmail}/token:${inputs.zendeskApiToken}`).toString("base64"));
-    }
-    return masked;
-}
 function readInputs() {
     return {
         githubToken: core.getInput("github_token"),
         zendeskSubdomain: core.getInput("zendesk_subdomain"),
+        zendeskClientId: core.getInput("zendesk_client_id"),
+        zendeskClientSecret: core.getInput("zendesk_client_secret"),
         zendeskEmail: core.getInput("zendesk_email"),
-        zendeskApiToken: core.getInput("zendesk_api_token", { trimWhitespace: false }),
-        slackWebhookUrl: core.getInput("slack_webhook_url", { trimWhitespace: false }),
+        zendeskApiToken: core.getInput("zendesk_api_token"),
+        slackWebhookUrl: core.getInput("slack_webhook_url"),
         tag: core.getInput("tag"),
         dryRun: parseDryRun(core.getInput("dry_run")),
         ticketPattern: core.getInput("ticket_pattern"),
@@ -197,8 +191,13 @@ async function main() {
         throw new Error("GITHUB_EVENT_PATH is not set. This action only runs inside GitHub Actions.");
     }
     const inputs = readInputs();
-    for (const secret of secretsToMask(inputs))
-        core.setSecret(secret);
+    for (const secret of [inputs.zendeskClientSecret, inputs.zendeskApiToken, inputs.slackWebhookUrl]) {
+        if (secret.trim())
+            core.setSecret(secret);
+    }
+    if (inputs.zendeskApiToken && inputs.zendeskEmail) {
+        core.setSecret(Buffer.from(`${inputs.zendeskEmail.trim()}/token:${inputs.zendeskApiToken.trim()}`).toString("base64"));
+    }
     const payload = JSON.parse((0, node_fs_1.readFileSync)(eventPath, "utf8"));
     const repository = process.env.GITHUB_REPOSITORY ??
         (payload?.repository?.full_name ?? "");
@@ -210,6 +209,7 @@ async function main() {
         apiUrl: process.env.GITHUB_API_URL ?? "https://api.github.com",
         log: { info: core.info, warn: core.warning, error: core.error },
         setOutput: core.setOutput,
+        mask: core.setSecret,
         fetchImpl: (url, init) => fetch(url, init),
         sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     });
@@ -329,6 +329,38 @@ function readEvent(event, repository) {
 function describe(message) {
     return message instanceof Error ? message.message : "The request did not complete.";
 }
+/** Checks the settings and builds what the run needs. Throws before any request is made when something is missing. */
+function prepareServices(inputs, context) {
+    const slackWebhook = inputs.slackWebhookUrl.trim();
+    if (slackWebhook)
+        (0, slack_1.validateSlackWebhook)(slackWebhook);
+    if (inputs.dryRun)
+        return { zendesk: null, slackWebhook };
+    if (!inputs.zendeskSubdomain.trim()) {
+        throw new ActionError("zendesk_subdomain is required unless dry_run is true.");
+    }
+    const oauthClient = inputs.zendeskClientId.trim() && inputs.zendeskClientSecret.trim()
+        ? { kind: "oauth", clientId: inputs.zendeskClientId.trim(), clientSecret: inputs.zendeskClientSecret.trim() }
+        : null;
+    const apiToken = inputs.zendeskEmail.trim() && inputs.zendeskApiToken.trim()
+        ? { kind: "token", email: inputs.zendeskEmail.trim(), token: inputs.zendeskApiToken.trim() }
+        : null;
+    // The OAuth client wins when both ways of signing in are given, because it is the one that lasts.
+    const credentials = oauthClient ?? apiToken;
+    if (!credentials) {
+        throw new ActionError("Sign in to Zendesk with zendesk_client_id and zendesk_client_secret, or with zendesk_email and zendesk_api_token, unless dry_run is true.");
+    }
+    return {
+        zendesk: (0, zendesk_1.createZendesk)({
+            subdomain: inputs.zendeskSubdomain,
+            credentials,
+            fetchImpl: context.fetchImpl,
+            sleep: context.sleep,
+            onAccessToken: context.mask,
+        }),
+        slackWebhook,
+    };
+}
 async function run(inputs, event, context) {
     const { log } = context;
     const data = readEvent(event, context.repository);
@@ -340,14 +372,8 @@ async function run(inputs, event, context) {
     const { change } = data;
     log.info(`Reading ${(0, notes_1.describeChange)(change)} in ${context.repository} for ticket references.`);
     const pattern = (0, tickets_1.compileTicketPattern)(inputs.ticketPattern);
-    const missing = [
-        !inputs.zendeskSubdomain.trim() && "zendesk_subdomain",
-        !inputs.zendeskEmail.trim() && "zendesk_email",
-        !inputs.zendeskApiToken.trim() && "zendesk_api_token",
-    ].filter((name) => name !== false);
-    if (missing.length > 0 && !inputs.dryRun) {
-        throw new ActionError(`${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} required unless dry_run is true.`);
-    }
+    // Everything that can be wrong with the settings is found before the first request goes out.
+    const { zendesk, slackWebhook } = prepareServices(inputs, context);
     if (data.pullNumber !== undefined) {
         const commits = await (0, github_1.listCommitMessages)({
             apiUrl: context.apiUrl,
@@ -376,19 +402,6 @@ async function run(inputs, event, context) {
     if (ticketIds.length > exports.MAX_TICKETS_PER_RUN) {
         throw new ActionError(`${ticketIds.length} tickets exceed the limit of ${exports.MAX_TICKETS_PER_RUN} per run. Narrow ticket_pattern so that it matches fewer things.`);
     }
-    // Everything that can be wrong with the settings is found before the first request goes out.
-    const slackWebhook = inputs.slackWebhookUrl.trim();
-    if (slackWebhook)
-        (0, slack_1.validateSlackWebhook)(slackWebhook);
-    const zendesk = inputs.dryRun
-        ? null
-        : (0, zendesk_1.createZendesk)({
-            subdomain: inputs.zendeskSubdomain,
-            email: inputs.zendeskEmail,
-            token: inputs.zendeskApiToken,
-            fetchImpl: context.fetchImpl,
-            sleep: context.sleep,
-        });
     const note = (0, notes_1.noteText)(change);
     const key = (0, notes_1.noteKey)(change);
     const tag = inputs.tag.trim();
@@ -613,19 +626,21 @@ exports.ZendeskError = ZendeskError;
 const SUBDOMAIN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
 const TICKET_ID = /^\d+$/;
 const MAX_COMMENT_PAGES = 20;
+/** Reading a ticket's comments and writing a note and a tag. */
+const OAUTH_SCOPE = "tickets:read tickets:write";
 function normalize(value) {
     return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
-/** Zendesk's error code, when it sent a plain one, such as "Unauthorized". */
+/** Zendesk's error code, when it sent a plain one, such as "Unauthorized" or "invalid_client". */
 function errorCode(body) {
     if (typeof body !== "object" || body === null || !("error" in body))
         return null;
     const code = body.error;
-    return typeof code === "string" && /^[A-Za-z]+$/.test(code) ? code : null;
+    return typeof code === "string" && /^[A-Za-z_]+$/.test(code) ? code : null;
 }
-function failureMessage(result) {
+function failure(result, what) {
     const code = errorCode(result.body);
-    return `Zendesk answered ${result.status}${code ? ` (${code})` : ""}.`;
+    return new ZendeskError(`Zendesk answered ${result.status}${code ? ` (${code})` : ""}${what ? ` ${what}` : ""}.`);
 }
 function requireTicketId(ticketId) {
     if (!TICKET_ID.test(ticketId)) {
@@ -638,16 +653,50 @@ function createZendesk(options) {
         throw new ZendeskConfigError("zendesk_subdomain must contain letters, digits and hyphens only, for example \"acme\" for acme.zendesk.com.");
     }
     const base = `https://${subdomain}.zendesk.com`;
-    const headers = {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        // Zendesk authenticates an API token as the password of "email/token".
-        Authorization: `Basic ${Buffer.from(`${options.email}/token:${options.token}`).toString("base64")}`,
-    };
-    async function call(path, init = {}) {
-        const result = await (0, http_1.sendJson)(`${base}/api/v2${path}`, { ...init, headers: { ...headers, ...init.headers } }, { fetchImpl: options.fetchImpl, sleep: options.sleep });
+    const { credentials } = options;
+    // Signed in once per run: a request for an access token is made the first time it is needed.
+    let authorization = null;
+    async function signIn() {
+        if (authorization)
+            return authorization;
+        if (credentials.kind === "token") {
+            // Zendesk takes an API token as the password of "email/token".
+            authorization = `Basic ${Buffer.from(`${credentials.email}/token:${credentials.token}`).toString("base64")}`;
+            return authorization;
+        }
+        const result = await (0, http_1.sendJson)(`${base}/oauth/tokens`, {
+            method: "POST",
+            headers: { Accept: "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify({
+                grant_type: "client_credentials",
+                client_id: credentials.clientId,
+                client_secret: credentials.clientSecret,
+                scope: OAUTH_SCOPE,
+            }),
+        }, { fetchImpl: options.fetchImpl, sleep: options.sleep });
         if (result.status < 200 || result.status >= 300) {
-            throw new ZendeskError(failureMessage(result));
+            throw failure(result, "when asked for an access token");
+        }
+        const accessToken = result.body?.access_token;
+        if (typeof accessToken !== "string" || !accessToken) {
+            throw new ZendeskError("Zendesk did not return an access token.");
+        }
+        options.onAccessToken?.(accessToken);
+        authorization = `Bearer ${accessToken}`;
+        return authorization;
+    }
+    async function call(path, init = {}) {
+        const result = await (0, http_1.sendJson)(`${base}/api/v2${path}`, {
+            ...init,
+            headers: {
+                Accept: "application/json",
+                "Content-Type": "application/json",
+                Authorization: await signIn(),
+                ...init.headers,
+            },
+        }, { fetchImpl: options.fetchImpl, sleep: options.sleep });
+        if (result.status < 200 || result.status >= 300) {
+            throw failure(result);
         }
         return result;
     }

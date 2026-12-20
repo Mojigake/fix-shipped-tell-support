@@ -77,11 +77,15 @@ export function recordingLogger(): { lines: LogLines; logger: RunLogger } {
 }
 
 export const TOKEN = "zd-secret-token";
+export const CLIENT_SECRET = "zd-oauth-client-secret";
+export const ACCESS_TOKEN = "zd-oauth-access-token";
 export const WEBHOOK = "https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXXXXXXXXXX";
 
 export const defaultInputs: RunInputs = {
   githubToken: "github-secret-token",
   zendeskSubdomain: "acme",
+  zendeskClientId: "",
+  zendeskClientSecret: "",
   zendeskEmail: "agent@example.com",
   zendeskApiToken: TOKEN,
   slackWebhookUrl: "",
@@ -90,12 +94,23 @@ export const defaultInputs: RunInputs = {
   ticketPattern: "",
 };
 
+/** The same inputs, signed in with an OAuth client instead of an API token. */
+export const oauthInputs: RunInputs = {
+  ...defaultInputs,
+  zendeskClientId: "zd-oauth-client-id",
+  zendeskClientSecret: CLIENT_SECRET,
+  zendeskEmail: "",
+  zendeskApiToken: "",
+};
+
 export interface Harness {
   context: RunContext;
   calls: RecordedCall[];
   log: LogLines;
   outputs: Record<string, string>;
   delays: number[];
+  /** Every value the action asked to keep out of the log. */
+  masked: string[];
 }
 
 export function harness(router: Router = () => undefined): Harness {
@@ -103,17 +118,21 @@ export function harness(router: Router = () => undefined): Harness {
   const { sleep, delays } = recordingSleep();
   const { lines: log, logger } = recordingLogger();
   const outputs: Record<string, string> = {};
+  const masked: string[] = [];
   const context: RunContext = {
     repository: "acme/api",
     apiUrl: "https://api.github.com",
     log: logger,
+    mask: (value) => {
+      masked.push(value);
+    },
     setOutput: (name, value) => {
       outputs[name] = value;
     },
     fetchImpl,
     sleep,
   };
-  return { context, calls, log, outputs, delays };
+  return { context, calls, log, outputs, delays, masked };
 }
 
 export function mergedPullRequestEvent(

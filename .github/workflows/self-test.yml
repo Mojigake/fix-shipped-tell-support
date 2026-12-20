@@ -1,0 +1,31 @@
+# Runs this action on this repository's own merged pull requests.
+#
+# Dry run by default: the log shows the notes the action would add, and Zendesk
+# and Slack are not contacted. That keeps the workflow harmless in any fork.
+#
+# With the repository variable LIVE_TEST set to "true", it runs for real
+# against the Zendesk account described by the repository secrets
+# ZENDESK_SUBDOMAIN, ZENDESK_CLIENT_ID and ZENDESK_CLIENT_SECRET. That is the
+# way to check a real internal note. Set the variable back afterwards.
+name: Self test
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  self-test:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          dry_run: ${{ vars.LIVE_TEST != 'true' }}
+          zendesk_subdomain: ${{ vars.LIVE_TEST == 'true' && secrets.ZENDESK_SUBDOMAIN || 'octo' }}
+          zendesk_client_id: ${{ secrets.ZENDESK_CLIENT_ID }}
+          zendesk_client_secret: ${{ secrets.ZENDESK_CLIENT_SECRET }}

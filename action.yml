@@ -17,14 +17,26 @@ inputs:
   zendesk_subdomain:
     description: The Zendesk subdomain, which is the part before .zendesk.com.
     required: true
+  zendesk_client_id:
+    description: >-
+      The Identifier of a confidential OAuth client from Zendesk Admin Center.
+      This is the recommended way to sign in, because Zendesk is retiring API
+      tokens.
+    required: false
+  zendesk_client_secret:
+    description: The Secret of that OAuth client. Pass it from a secret.
+    required: false
   zendesk_email:
-    description: The email address of a Zendesk agent or admin.
-    required: true
+    description: >-
+      Only for signing in with an API token: the email address of a Zendesk
+      agent or admin. Not needed with an OAuth client.
+    required: false
   zendesk_api_token:
     description: >-
-      The Zendesk API token that belongs to that email address. Pass it from a
-      secret.
-    required: true
+      Only for signing in with an API token: the Zendesk API token that belongs
+      to that email address. Not needed with an OAuth client. Zendesk turns API
+      tokens off on April 30, 2027.
+    required: false
   slack_webhook_url:
     description: >-
       Optional Slack incoming webhook. When set, one message per run lists the

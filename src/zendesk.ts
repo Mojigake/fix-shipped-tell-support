@@ -2,12 +2,23 @@
 
 import { FetchLike, HttpResult, Sleep, TransportError, sendJson } from "./http";
 
+/**
+ * How the action signs in. Zendesk is retiring API tokens (new accounts cannot
+ * create them, and all of them stop working on April 30, 2027), so an OAuth
+ * client is the way that lasts. The token sign-in stays for accounts that
+ * already have one.
+ */
+export type ZendeskCredentials =
+  | { kind: "oauth"; clientId: string; clientSecret: string }
+  | { kind: "token"; email: string; token: string };
+
 export interface ZendeskOptions {
   subdomain: string;
-  email: string;
-  token: string;
+  credentials: ZendeskCredentials;
   fetchImpl: FetchLike;
   sleep: Sleep;
+  /** Called with each access token, so that the caller can mask it in the log. */
+  onAccessToken?: (accessToken: string) => void;
 }
 
 export interface ZendeskComment {
@@ -43,21 +54,23 @@ export interface Zendesk {
 const SUBDOMAIN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
 const TICKET_ID = /^\d+$/;
 const MAX_COMMENT_PAGES = 20;
+/** Reading a ticket's comments and writing a note and a tag. */
+const OAUTH_SCOPE = "tickets:read tickets:write";
 
 function normalize(value: unknown): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
-/** Zendesk's error code, when it sent a plain one, such as "Unauthorized". */
+/** Zendesk's error code, when it sent a plain one, such as "Unauthorized" or "invalid_client". */
 function errorCode(body: unknown): string | null {
   if (typeof body !== "object" || body === null || !("error" in body)) return null;
   const code = (body as { error?: unknown }).error;
-  return typeof code === "string" && /^[A-Za-z]+$/.test(code) ? code : null;
+  return typeof code === "string" && /^[A-Za-z_]+$/.test(code) ? code : null;
 }
 
-function failureMessage(result: HttpResult): string {
+function failure(result: HttpResult, what?: string): ZendeskError {
   const code = errorCode(result.body);
-  return `Zendesk answered ${result.status}${code ? ` (${code})` : ""}.`;
+  return new ZendeskError(`Zendesk answered ${result.status}${code ? ` (${code})` : ""}${what ? ` ${what}` : ""}.`);
 }
 
 function requireTicketId(ticketId: string): void {
@@ -74,21 +87,58 @@ export function createZendesk(options: ZendeskOptions): Zendesk {
     );
   }
   const base = `https://${subdomain}.zendesk.com`;
-  const headers = {
-    Accept: "application/json",
-    "Content-Type": "application/json",
-    // Zendesk authenticates an API token as the password of "email/token".
-    Authorization: `Basic ${Buffer.from(`${options.email}/token:${options.token}`).toString("base64")}`,
-  };
+  const { credentials } = options;
+  // Signed in once per run: a request for an access token is made the first time it is needed.
+  let authorization: string | null = null;
+
+  async function signIn(): Promise<string> {
+    if (authorization) return authorization;
+    if (credentials.kind === "token") {
+      // Zendesk takes an API token as the password of "email/token".
+      authorization = `Basic ${Buffer.from(`${credentials.email}/token:${credentials.token}`).toString("base64")}`;
+      return authorization;
+    }
+    const result = await sendJson(
+      `${base}/oauth/tokens`,
+      {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grant_type: "client_credentials",
+          client_id: credentials.clientId,
+          client_secret: credentials.clientSecret,
+          scope: OAUTH_SCOPE,
+        }),
+      },
+      { fetchImpl: options.fetchImpl, sleep: options.sleep },
+    );
+    if (result.status < 200 || result.status >= 300) {
+      throw failure(result, "when asked for an access token");    }
+    const accessToken = (result.body as { access_token?: unknown } | null)?.access_token;
+    if (typeof accessToken !== "string" || !accessToken) {
+      throw new ZendeskError("Zendesk did not return an access token.");
+    }
+    options.onAccessToken?.(accessToken);
+    authorization = `Bearer ${accessToken}`;
+    return authorization;
+  }
 
   async function call(path: string, init: RequestInit = {}): Promise<HttpResult> {
     const result = await sendJson(
       `${base}/api/v2${path}`,
-      { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } },
+      {
+        ...init,
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: await signIn(),
+          ...(init.headers as Record<string, string> | undefined),
+        },
+      },
       { fetchImpl: options.fetchImpl, sleep: options.sleep },
     );
     if (result.status < 200 || result.status >= 300) {
-      throw new ZendeskError(failureMessage(result));
+      throw failure(result);
     }
     return result;
   }

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ACCESS_TOKEN,
+  CLIENT_SECRET,
   COMMITS_URL,
   TOKEN,
   WEBHOOK,
@@ -9,6 +11,7 @@ import {
   commitsReply,
   harness,
   defaultInputs,
+  oauthInputs,
   mergedPullRequestEvent,
   releaseEvent,
   type Reply,
@@ -30,6 +33,8 @@ interface ZendeskState {
   noteStatus?: number;
   tagStatus?: number;
   slackStatus?: number;
+  /** Status for the request of an OAuth access token, when it should fail. */
+  tokenStatus?: number;
   extra?: Router;
 }
 
@@ -40,6 +45,10 @@ function standardRouter(state: ZendeskState): Router {
     if (extra) return extra;
     if (call.url.startsWith(COMMITS_URL)) return commitsReply(state.commits ?? []);
     if (call.url === WEBHOOK) return { status: state.slackStatus ?? 200, body: "ok" };
+    if (call.url === "https://acme.zendesk.com/oauth/tokens") {
+      if (state.tokenStatus) return { status: state.tokenStatus, body: { error: "invalid_client" } };
+      return { status: 201, body: { access_token: ACCESS_TOKEN, token_type: "bearer", expires_in: 1800 } };
+    }
     const comments = /\/tickets\/(\d+)\/comments\.json/.exec(call.url);
     if (comments) {
       const status = state.commentStatus?.[comments[1] ?? ""];
@@ -323,19 +332,84 @@ test("a broken ticket pattern stops the run before any request", async () => {
   assert.equal(h.calls.length, 0);
 });
 
-test("a real run without the Zendesk settings stops before any request and names what is missing", async () => {
+test("a real run without a subdomain is refused before any request", async () => {
   const h = harness(standardRouter({}));
   await assert.rejects(
-    run(
-      { ...defaultInputs, zendeskSubdomain: "", zendeskApiToken: "" },
-      mergedPullRequestEvent(),
-      h.context,
-    ),
+    run({ ...defaultInputs, zendeskSubdomain: "" }, mergedPullRequestEvent(), h.context),
     (error: unknown) =>
-      error instanceof ActionError &&
-      error.message === "zendesk_subdomain, zendesk_api_token are required unless dry_run is true.",
+      error instanceof ActionError && error.message === "zendesk_subdomain is required unless dry_run is true.",
   );
   assert.equal(h.calls.length, 0);
+});
+
+test("a real run without a complete way of signing in is refused before any request", async () => {
+  const withoutSignIn = { zendeskEmail: "", zendeskApiToken: "", zendeskClientId: "", zendeskClientSecret: "" };
+  const incomplete = [
+    withoutSignIn,
+    // One half of a pair is not enough.
+    { ...withoutSignIn, zendeskApiToken: TOKEN },
+    { ...withoutSignIn, zendeskClientId: oauthInputs.zendeskClientId },
+    { ...withoutSignIn, zendeskClientSecret: CLIENT_SECRET },
+  ];
+  for (const inputs of incomplete) {
+    const h = harness(standardRouter({}));
+    await assert.rejects(
+      run({ ...defaultInputs, ...inputs }, mergedPullRequestEvent(), h.context),
+      (error: unknown) =>
+        error instanceof ActionError &&
+        error.message ===
+          "Sign in to Zendesk with zendesk_client_id and zendesk_client_secret, or with zendesk_email and zendesk_api_token, unless dry_run is true.",
+    );
+    assert.equal(h.calls.length, 0);
+  }
+});
+
+test("with an OAuth client: one access-token request per run, then that token on every Zendesk request", async () => {
+  const h = harness(standardRouter({ commits: ["ZD-101 and ZD-102"] }));
+  await run(oauthInputs, mergedPullRequestEvent(), h.context);
+
+  const tokenRequests = callsTo(h.calls, "/oauth/tokens");
+  assert.equal(tokenRequests.length, 1);
+  assert.equal(tokenRequests[0]?.method, "POST");
+  assert.deepEqual(tokenRequests[0]?.body, {
+    grant_type: "client_credentials",
+    client_id: "zd-oauth-client-id",
+    client_secret: CLIENT_SECRET,
+    scope: "tickets:read tickets:write",
+  });
+
+  const zendeskRequests = callsTo(h.calls, "/api/v2/");
+  assert.equal(zendeskRequests.length, 6);
+  for (const request of zendeskRequests) {
+    assert.equal(request.headers.authorization, `Bearer ${ACCESS_TOKEN}`);
+  }
+  assert.ok(h.calls.indexOf(tokenRequests[0]!) < h.calls.indexOf(zendeskRequests[0]!));
+  assert.deepEqual(h.masked, [ACCESS_TOKEN]);
+
+  const logged = allLogLines(h.log);
+  assert.ok(!logged.includes(CLIENT_SECRET));
+  assert.ok(!logged.includes(ACCESS_TOKEN));
+});
+
+test("when both ways of signing in are given, the OAuth client is used", async () => {
+  const h = harness(standardRouter({ commits: ["ZD-101"] }));
+  await run({ ...oauthInputs, zendeskEmail: "agent@example.com", zendeskApiToken: TOKEN }, mergedPullRequestEvent(), h.context);
+  assert.equal(callsTo(h.calls, "/oauth/tokens").length, 1);
+  assert.ok(!h.calls.some((call) => String(call.headers.authorization).startsWith("Basic ")));
+});
+
+test("a refused access token is reported by status and code, and no ticket is touched", async () => {
+  const h = harness(standardRouter({ commits: ["ZD-101"], tokenStatus: 401 }));
+  await assert.rejects(
+    run(oauthInputs, mergedPullRequestEvent(), h.context),
+    (error: unknown) =>
+      error instanceof ActionError && /1 of 1 ticket\(s\) could not be updated: 101/.test(error.message),
+  );
+  assert.deepEqual(h.log.error, [
+    "Ticket 101: Zendesk answered 401 (invalid_client) when asked for an access token. The note was not added.",
+  ]);
+  assert.equal(callsTo(h.calls, "/api/v2/").length, 0);
+  assert.equal(callsTo(h.calls, "/oauth/tokens").length, 1);
 });
 
 test("a wrong subdomain or webhook is refused before Zendesk or Slack is contacted", async () => {

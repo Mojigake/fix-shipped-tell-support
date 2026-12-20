@@ -19,8 +19,11 @@ jobs:
       - uses: Mojigake/fix-shipped-tell-support@v1
         with:
           zendesk_subdomain: ${{ secrets.ZENDESK_SUBDOMAIN }}
-          zendesk_email: ${{ secrets.ZENDESK_EMAIL }}
-          zendesk_api_token: ${{ secrets.ZENDESK_API_TOKEN }}
+          zendesk_client_id: ${{ secrets.ZENDESK_CLIENT_ID }}
+          zendesk_client_secret: ${{ secrets.ZENDESK_CLIENT_SECRET }}
+          # To sign in with an API token instead, remove the two client lines and use:
+          # zendesk_email: ${{ secrets.ZENDESK_EMAIL }}
+          # zendesk_api_token: ${{ secrets.ZENDESK_API_TOKEN }}
           # Optional:
           # slack_webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
           # dry_run: true
