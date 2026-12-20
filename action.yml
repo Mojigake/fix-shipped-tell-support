@@ -12,7 +12,8 @@ inputs:
   github_token:
     description: >-
       Token used to read the commit messages of the pull request. The workflow's
-      own token is enough.
+      own token is enough when the workflow grants pull-requests: read, as the
+      example workflow does.
     default: ${{ github.token }}
   zendesk_subdomain:
     description: The Zendesk subdomain, which is the part before .zendesk.com.

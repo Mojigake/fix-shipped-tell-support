@@ -12,6 +12,7 @@ import {
   ZendeskConfigError,
   ZendeskCredentials,
   ZendeskError,
+  ZendeskUnconfirmedError,
   answerWasLost,
   createZendesk,
 } from "./zendesk";
@@ -330,11 +331,10 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
       stopped = reasonToStop(error);
       if (stopped) {
         log.error(`Ticket ${ticketId}: ${describe(error)} It was not updated.`);
-      } else if (answerWasLost(error)) {
+      } else if (error instanceof ZendeskUnconfirmedError) {
+        // The message says itself that the note may or may not be on the ticket.
         uncertain.push(ticketId);
-        log.error(
-          `Ticket ${ticketId}: ${describe(error)} The answer was lost, so the note may or may not be on the ticket. Run the job again to check; it adds nothing twice.`,
-        );
+        log.error(`Ticket ${ticketId}: ${describe(error)}`);
       } else {
         failed.push(ticketId);
         log.error(`Ticket ${ticketId}: ${describe(error)} The note was not added.`);
@@ -407,4 +407,4 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
   }
 }
 
-export { TransportError, ZendeskAuthError, ZendeskConfigError, ZendeskError };
+export { TransportError, ZendeskAuthError, ZendeskConfigError, ZendeskError, ZendeskUnconfirmedError };
