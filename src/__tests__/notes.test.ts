@@ -13,7 +13,7 @@ test("the merged note names the repository, the pull request and its link", () =
     noteText(change),
     "Fix merged in acme/api#123 (https://github.com/acme/api/pull/123). Let the customer know.",
   );
-  assert.equal(noteKey(change), "Fix merged in acme/api#123 (https://github.com/acme/api/pull/123)");
+  assert.equal(noteKey(change), "Fix merged in acme/api#123");
   assert.equal(describeChange(change), "pull request #123 merged");
 });
 
@@ -23,11 +23,12 @@ test("the released note names the tag and the release link", () => {
     noteText(change),
     "Fix released in v1.2.0 (https://github.com/acme/api/releases/tag/v1.2.0). Let the customer know.",
   );
-  assert.equal(noteKey(change), "Fix released in v1.2.0 (https://github.com/acme/api/releases/tag/v1.2.0)");
+  assert.equal(noteKey(change), "Fix released in v1.2.0");
   assert.equal(describeChange(change), "release v1.2.0 published");
 });
 
-test("the key is the first sentence, so a note is recognisable by it", () => {
+test("the key is the start of the note, before the link, so a note is recognised by it", () => {
   const change = { kind: "release" as const, tag: "v2", link: "https://github.com/acme/api/releases/tag/v2" };
-  assert.ok(noteText(change).startsWith(`${noteKey(change)}. `));
+  assert.equal(noteKey(change), "Fix released in v2");
+  assert.ok(noteText(change).startsWith(`${noteKey(change)} (`));
 });

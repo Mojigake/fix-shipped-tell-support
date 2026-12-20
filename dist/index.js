@@ -15,6 +15,14 @@ function nextPageLink(header) {
     const match = header ? /<([^>]+)>;\s*rel="next"/.exec(header) : null;
     return match?.[1] ?? null;
 }
+function originOf(url) {
+    try {
+        return new URL(url).origin;
+    }
+    catch {
+        return "";
+    }
+}
 async function listCommitMessages(options) {
     const headers = {
         Accept: "application/vnd.github+json",
@@ -22,12 +30,16 @@ async function listCommitMessages(options) {
         "User-Agent": "fix-shipped-tell-support",
         "X-GitHub-Api-Version": "2022-11-28",
     };
+    // The token is sent to this server and to no other, whatever a next page says.
+    const apiOrigin = originOf(options.apiUrl);
     const messages = [];
     let url = `${options.apiUrl}/repos/${options.owner}/${options.repo}/pulls/${options.pullNumber}/commits?per_page=100`;
     for (let page = 1; url && page <= MAX_PAGES; page += 1) {
         let result;
         try {
-            result = await (0, http_1.sendJson)(url, { headers }, { fetchImpl: options.fetchImpl, sleep: options.sleep });
+            result = await (0, http_1.sendJson)(url, { headers }, 
+            // Reading twice changes nothing.
+            { fetchImpl: options.fetchImpl, sleep: options.sleep, retryTransportErrors: true });
         }
         catch (error) {
             return { messages, failure: error instanceof http_1.TransportError ? error.message : "GitHub could not be reached." };
@@ -42,7 +54,17 @@ async function listCommitMessages(options) {
                     messages.push(message);
             }
         }
-        url = nextPageLink(result.headers.get("link"));
+        const next = nextPageLink(result.headers.get("link"));
+        if (next && originOf(next) !== apiOrigin) {
+            return { messages, failure: "GitHub named a next page on another server. The commits read so far are used." };
+        }
+        url = next;
+    }
+    if (url) {
+        return {
+            messages,
+            failure: `The pull request has more commits than the action reads (${MAX_PAGES * 100}). The commits beyond them are not searched.`,
+        };
     }
     return { messages };
 }
@@ -67,7 +89,8 @@ class TransportError extends Error {
     }
 }
 exports.TransportError = TransportError;
-const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+/** Zendesk asks for at most a minute of waiting in Retry-After; this leaves room for more. */
+const DEFAULT_MAX_RETRY_DELAY_MS = 120000;
 function hostOf(url) {
     try {
         return new URL(url).host;
@@ -81,7 +104,7 @@ function reasonOf(error) {
     return /^[A-Za-z]+$/.test(name) ? name : "Error";
 }
 function retryDelayMs(headers, attempt, maximumMs) {
-    const retryAfter = Number(headers.get("retry-after"));
+    const retryAfter = Number(headers?.get("retry-after"));
     if (Number.isFinite(retryAfter) && retryAfter > 0) {
         return Math.min(retryAfter * 1000, maximumMs);
     }
@@ -89,18 +112,24 @@ function retryDelayMs(headers, attempt, maximumMs) {
 }
 async function sendJson(url, init, options) {
     const attempts = options.attempts ?? 3;
+    const maximumDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
     for (let attempt = 1;; attempt += 1) {
         let response;
+        let text;
         try {
             response = await options.fetchImpl(url, {
                 ...init,
                 signal: AbortSignal.timeout(options.timeoutMs ?? 15000),
             });
+            text = await response.text();
         }
         catch (error) {
+            if (options.retryTransportErrors !== false && attempt < attempts) {
+                await options.sleep(retryDelayMs(null, attempt, maximumDelayMs));
+                continue;
+            }
             throw new TransportError(`The request to ${hostOf(url)} did not complete (${reasonOf(error)}).`);
         }
-        const text = await response.text();
         let body = null;
         if (text) {
             try {
@@ -110,8 +139,9 @@ async function sendJson(url, init, options) {
                 body = text;
             }
         }
-        if (RETRYABLE_STATUSES.has(response.status) && attempt < attempts) {
-            await options.sleep(retryDelayMs(response.headers, attempt, options.maxRetryDelayMs ?? 30000));
+        const retryable = response.status === 429 || (options.retryServerErrors !== false && response.status >= 500);
+        if (retryable && attempt < attempts) {
+            await options.sleep(retryDelayMs(response.headers, attempt, maximumDelayMs));
             continue;
         }
         return { status: response.status, headers: response.headers, body };
@@ -232,17 +262,18 @@ exports.noteKey = noteKey;
 exports.noteText = noteText;
 exports.describeChange = describeChange;
 /**
- * The first sentence of the note. It is unique per pull request or release,
- * so the action treats a ticket that already has it as up to date.
+ * The start of the note, without the link. It names one pull request or one
+ * release and nothing else, so the action treats a ticket that already has a
+ * comment starting with it as up to date.
  */
 function noteKey(change) {
     return change.kind === "pull_request"
-        ? `Fix merged in ${change.repository}#${change.number} (${change.link})`
-        : `Fix released in ${change.tag} (${change.link})`;
+        ? `Fix merged in ${change.repository}#${change.number}`
+        : `Fix released in ${change.tag}`;
 }
 /** The full text of the internal note. */
 function noteText(change) {
-    return `${noteKey(change)}. Let the customer know.`;
+    return `${noteKey(change)} (${change.link}). Let the customer know.`;
 }
 /** Short human description, used in logs and in the Slack message. */
 function describeChange(change) {
@@ -261,7 +292,7 @@ function describeChange(change) {
 
 /** What the action does on one event, written without the Actions toolkit so that it is easy to test. */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ZendeskError = exports.ZendeskConfigError = exports.TransportError = exports.ActionError = exports.MAX_TICKETS_PER_RUN = void 0;
+exports.ZendeskError = exports.ZendeskConfigError = exports.ZendeskAuthError = exports.TransportError = exports.ActionError = exports.MAX_TICKETS_PER_RUN = void 0;
 exports.run = run;
 const github_1 = __nccwpck_require__(6681);
 const http_1 = __nccwpck_require__(5978);
@@ -270,8 +301,9 @@ const notes_1 = __nccwpck_require__(7281);
 const slack_1 = __nccwpck_require__(7288);
 const tickets_1 = __nccwpck_require__(5993);
 const zendesk_1 = __nccwpck_require__(964);
-Object.defineProperty(exports, "ZendeskError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskError; } }));
+Object.defineProperty(exports, "ZendeskAuthError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskAuthError; } }));
 Object.defineProperty(exports, "ZendeskConfigError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskConfigError; } }));
+Object.defineProperty(exports, "ZendeskError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskError; } }));
 exports.MAX_TICKETS_PER_RUN = 50;
 /** The run cannot finish and the workflow should fail. */
 class ActionError extends Error {
@@ -287,7 +319,16 @@ function asRecord(value) {
 function text(value) {
     return typeof value === "string" ? value : "";
 }
-/** Reads the event. Returns null when a pull request was closed without being merged. */
+function comesFromAnotherRepository(pullRequest, repository) {
+    const head = asRecord(pullRequest.head);
+    const repo = head && asRecord(head.repo);
+    if (!repo)
+        return false;
+    // The name tells a fork apart even when the repository that runs the action is a fork itself.
+    const name = text(repo.full_name);
+    return name ? name.toLowerCase() !== repository.toLowerCase() : repo.fork === true;
+}
+/** Reads the event. The outcome says why there is nothing to do when the event is not a merged pull request or a published release. */
 function readEvent(event, repository) {
     const payload = asRecord(event.payload);
     if (event.name === "pull_request") {
@@ -295,20 +336,32 @@ function readEvent(event, repository) {
         if (!pullRequest || typeof pullRequest.number !== "number") {
             throw new ActionError("The pull_request event payload does not describe a pull request.");
         }
-        if (pullRequest.merged !== true)
-            return null;
+        const action = text(payload?.action);
+        if (action && action !== "closed") {
+            return { nothingToDo: `Nothing to do: this pull request event is "${action}", not "closed".` };
+        }
+        if (pullRequest.merged !== true) {
+            return { nothingToDo: "The pull request was closed without being merged. Nothing to do." };
+        }
         const number = pullRequest.number;
         const link = text(pullRequest.html_url) || `https://github.com/${repository}/pull/${number}`;
         return {
-            change: { kind: "pull_request", repository, number, link },
-            sources: [
-                { label: "title", text: text(pullRequest.title) },
-                { label: "body", text: text(pullRequest.body) },
-            ],
-            pullNumber: number,
+            data: {
+                change: { kind: "pull_request", repository, number, link },
+                sources: [
+                    { label: "title", text: text(pullRequest.title) },
+                    { label: "body", text: text(pullRequest.body) },
+                ],
+                pullNumber: number,
+                fromFork: comesFromAnotherRepository(pullRequest, repository),
+            },
         };
     }
     if (event.name === "release") {
+        const action = text(payload?.action);
+        if (action !== "published") {
+            return { nothingToDo: `Nothing to do: this release event is "${action}", not "published".` };
+        }
         const release = payload && asRecord(payload.release);
         if (!release || !text(release.tag_name)) {
             throw new ActionError("The release event payload does not name a release tag.");
@@ -317,17 +370,36 @@ function readEvent(event, repository) {
         const link = text(release.html_url) ||
             `https://github.com/${repository}/releases/tag/${encodeURIComponent(tag)}`;
         return {
-            change: { kind: "release", tag, link },
-            sources: [
-                { label: "name", text: text(release.name) },
-                { label: "notes", text: text(release.body) },
-            ],
+            data: {
+                change: { kind: "release", tag, link },
+                sources: [
+                    { label: "name", text: text(release.name) },
+                    { label: "notes", text: text(release.body) },
+                ],
+                fromFork: false,
+            },
         };
     }
     throw new ActionError(`This action runs on "pull_request" (closed) and "release" (published) events. It was started by "${event.name}".`);
 }
 function describe(message) {
     return message instanceof Error ? message.message : "The request did not complete.";
+}
+/** A refused sign-in would be refused for every ticket after it, so the run stops at the first one. */
+function stopIfSignInFailed(error) {
+    if (error instanceof zendesk_1.ZendeskAuthError) {
+        throw new ActionError(`${describe(error)} No further ticket was tried.`);
+    }
+}
+/** One complete way of signing in, or null. The OAuth client is used when both are given, because it is the one that lasts. */
+function completeSignIn(inputs) {
+    const oauth = inputs.zendeskClientId.trim() && inputs.zendeskClientSecret.trim()
+        ? { kind: "oauth", clientId: inputs.zendeskClientId.trim(), clientSecret: inputs.zendeskClientSecret.trim() }
+        : null;
+    const token = inputs.zendeskEmail.trim() && inputs.zendeskApiToken.trim()
+        ? { kind: "token", email: inputs.zendeskEmail.trim(), token: inputs.zendeskApiToken.trim() }
+        : null;
+    return oauth ?? token;
 }
 /** Checks the settings and builds what the run needs. Throws before any request is made when something is missing. */
 function prepareServices(inputs, context) {
@@ -339,14 +411,7 @@ function prepareServices(inputs, context) {
     if (!inputs.zendeskSubdomain.trim()) {
         throw new ActionError("zendesk_subdomain is required unless dry_run is true.");
     }
-    const oauthClient = inputs.zendeskClientId.trim() && inputs.zendeskClientSecret.trim()
-        ? { kind: "oauth", clientId: inputs.zendeskClientId.trim(), clientSecret: inputs.zendeskClientSecret.trim() }
-        : null;
-    const apiToken = inputs.zendeskEmail.trim() && inputs.zendeskApiToken.trim()
-        ? { kind: "token", email: inputs.zendeskEmail.trim(), token: inputs.zendeskApiToken.trim() }
-        : null;
-    // The OAuth client wins when both ways of signing in are given, because it is the one that lasts.
-    const credentials = oauthClient ?? apiToken;
+    const credentials = completeSignIn(inputs);
     if (!credentials) {
         throw new ActionError("Sign in to Zendesk with zendesk_client_id and zendesk_client_secret, or with zendesk_email and zendesk_api_token, unless dry_run is true.");
     }
@@ -363,16 +428,23 @@ function prepareServices(inputs, context) {
 }
 async function run(inputs, event, context) {
     const { log } = context;
-    const data = readEvent(event, context.repository);
-    if (!data) {
-        log.info("The pull request was closed without being merged. Nothing to do.");
+    const outcome = readEvent(event, context.repository);
+    if ("nothingToDo" in outcome) {
+        log.info(outcome.nothingToDo);
         context.setOutput("tickets", "");
         return;
     }
+    const { data } = outcome;
     const { change } = data;
     log.info(`Reading ${(0, notes_1.describeChange)(change)} in ${context.repository} for ticket references.`);
     const pattern = (0, tickets_1.compileTicketPattern)(inputs.ticketPattern);
-    // Everything that can be wrong with the settings is found before the first request goes out.
+    // GitHub gives a run for a pull request from a fork no secrets. There is then no way to sign in, which is not a mistake in the settings.
+    if (data.fromFork && !inputs.dryRun && !completeSignIn(inputs)) {
+        log.warn("This pull request comes from a fork. GitHub passes no secrets to such a run, so there is no way to sign in to Zendesk. Nothing was added.");
+        context.setOutput("tickets", "");
+        return;
+    }
+    // Everything else that can be wrong with the settings is found before the first request goes out.
     const { zendesk, slackWebhook } = prepareServices(inputs, context);
     if (data.pullNumber !== undefined) {
         const commits = await (0, github_1.listCommitMessages)({
@@ -405,40 +477,64 @@ async function run(inputs, event, context) {
     const note = (0, notes_1.noteText)(change);
     const key = (0, notes_1.noteKey)(change);
     const tag = inputs.tag.trim();
-    const failures = [];
+    const added = [];
+    const alreadyNoted = [];
+    const failed = [];
+    const thing = change.kind === "pull_request" ? "pull request" : "release";
+    if (zendesk) {
+        try {
+            await zendesk.signIn();
+        }
+        catch (error) {
+            throw new ActionError(`${describe(error)} No ticket was changed.`);
+        }
+    }
     for (const ticketId of ticketIds) {
         if (!zendesk) {
             const withTag = tag ? ` and the tag "${tag}"` : "";
             log.info(`[dry run] Ticket ${ticketId} would get the internal note "${note}"${withTag}.`);
             continue;
         }
+        let result;
         try {
-            if (await zendesk.hasNote(ticketId, key)) {
-                log.info(`Ticket ${ticketId} already has a note for this ${change.kind === "pull_request" ? "pull request" : "release"}. Skipped.`);
-                continue;
-            }
-            await zendesk.addInternalNote(ticketId, note);
-            log.info(`Ticket ${ticketId}: internal note added.`);
+            result = await zendesk.addNoteOnce(ticketId, key, note);
         }
         catch (error) {
-            failures.push(ticketId);
+            stopIfSignInFailed(error);
+            failed.push(ticketId);
             log.error(`Ticket ${ticketId}: ${describe(error)} The note was not added.`);
             continue;
         }
-        if (tag) {
-            try {
-                await zendesk.addTag(ticketId, tag);
-                log.info(`Ticket ${ticketId}: tag "${tag}" added.`);
-            }
-            catch (error) {
-                log.warn(`Ticket ${ticketId}: ${describe(error)} The note was added, the tag "${tag}" was not.`);
-            }
+        if (result === "already_noted") {
+            alreadyNoted.push(ticketId);
+            log.info(`Ticket ${ticketId} already has a note for this ${thing}. The note was not added again.`);
+        }
+        else {
+            added.push(ticketId);
+            log.info(`Ticket ${ticketId}: internal note added.`);
+        }
+        if (!tag)
+            continue;
+        // Adding a tag twice changes nothing, so a ticket whose note was already there gets its tag tried too.
+        try {
+            await zendesk.addTag(ticketId, tag);
+            log.info(`Ticket ${ticketId}: tag "${tag}" is on the ticket.`);
+        }
+        catch (error) {
+            stopIfSignInFailed(error);
+            log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
         }
     }
-    const updated = ticketIds.filter((ticketId) => !failures.includes(ticketId));
-    if (slackWebhook && updated.length > 0) {
+    if (slackWebhook) {
         const subdomain = zendesk ? zendesk.subdomain : inputs.zendeskSubdomain.trim().toLowerCase();
-        const message = (0, slack_1.buildSlackMessage)({ change, repository: context.repository, ticketIds: updated, subdomain });
+        const message = (0, slack_1.buildSlackMessage)({
+            change,
+            repository: context.repository,
+            added: inputs.dryRun ? ticketIds : added,
+            alreadyNoted: inputs.dryRun ? [] : alreadyNoted,
+            failed,
+            subdomain,
+        });
         if (inputs.dryRun) {
             log.info("[dry run] Slack would get this message:");
             for (const line of message.split("\n"))
@@ -454,8 +550,8 @@ async function run(inputs, event, context) {
             }
         }
     }
-    if (failures.length > 0) {
-        throw new ActionError(`${failures.length} of ${ticketIds.length} ticket(s) could not be updated: ${failures.join(", ")}. See the errors above.`);
+    if (failed.length > 0) {
+        throw new ActionError(`${failed.length} of ${ticketIds.length} ticket(s) could not be updated: ${failed.join(", ")}. See the errors above.`);
     }
 }
 
@@ -509,17 +605,21 @@ function ticketLink(ticketId, subdomain) {
         return label;
     return `<https://${subdomain}.zendesk.com/agent/tickets/${ticketId}|${label}>`;
 }
-/** The message for one run: what shipped, and the tickets that got the note. */
+/** The message for one run: what shipped, and what became of each ticket. It names a ticket under one heading only. */
 function buildSlackMessage(parts) {
-    const { change, repository, ticketIds, subdomain } = parts;
+    const { change, repository, added, alreadyNoted, failed, subdomain } = parts;
     const what = change.kind === "pull_request"
         ? `Pull request <${change.link}|#${change.number}> merged`
         : `Release <${change.link}|${change.tag}> published`;
-    const tickets = ticketIds.map((ticketId) => ticketLink(ticketId, subdomain)).join(", ");
+    const line = (heading, ticketIds) => ticketIds?.length
+        ? [`${heading} ${ticketIds.map((ticketId) => ticketLink(ticketId, subdomain)).join(", ")}`]
+        : [];
     return [
         `Fix shipped in ${repository}`,
         `${what}.`,
-        `Internal note added to: ${tickets}`,
+        ...line("Internal note added to:", added),
+        ...line("Already had the note:", alreadyNoted),
+        ...line("Could not be updated:", failed),
     ].join("\n");
 }
 /** Posts the message. Resolves when Slack accepts it, throws otherwise. */
@@ -604,10 +704,17 @@ function findTicketIds(texts, pattern) {
 
 /** The Zendesk calls the action makes. Every comment it writes is an internal note. */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.TransportError = exports.ZendeskError = exports.ZendeskConfigError = void 0;
+exports.TransportError = exports.ZendeskAuthError = exports.ZendeskError = exports.ZendeskConfigError = void 0;
 exports.createZendesk = createZendesk;
 const http_1 = __nccwpck_require__(5978);
 Object.defineProperty(exports, "TransportError", ({ enumerable: true, get: function () { return http_1.TransportError; } }));
+const SUBDOMAIN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
+const TICKET_ID = /^\d+$/;
+const MAX_COMMENT_PAGES = 100;
+/** Reading a ticket's comments and writing a note and a tag. */
+const OAUTH_SCOPE = "tickets:read tickets:write";
+/** Tries for a note whose answer was lost. The first try is followed by a read, so a lost answer cannot add a second note. */
+const NOTE_ATTEMPTS = 3;
 class ZendeskConfigError extends Error {
     constructor(message) {
         super(message);
@@ -617,19 +724,38 @@ class ZendeskConfigError extends Error {
 exports.ZendeskConfigError = ZendeskConfigError;
 /** Zendesk answered with an error status. The message holds the status and Zendesk's error code only. */
 class ZendeskError extends Error {
-    constructor(message) {
+    status;
+    constructor(message, status = null) {
         super(message);
         this.name = "ZendeskError";
+        this.status = status;
     }
 }
 exports.ZendeskError = ZendeskError;
-const SUBDOMAIN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
-const TICKET_ID = /^\d+$/;
-const MAX_COMMENT_PAGES = 20;
-/** Reading a ticket's comments and writing a note and a tag. */
-const OAUTH_SCOPE = "tickets:read tickets:write";
+/** Zendesk did not accept the sign-in. Nothing else can be tried until the settings are fixed. */
+class ZendeskAuthError extends ZendeskError {
+    constructor(message, status = null) {
+        super(message, status);
+        this.name = "ZendeskAuthError";
+    }
+}
+exports.ZendeskAuthError = ZendeskAuthError;
 function normalize(value) {
     return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+const ENTITIES = {
+    "&amp;": "&",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&quot;": '"',
+    "&#39;": "'",
+    "&nbsp;": " ",
+};
+/** The words of an HTML comment, without its markup, so that a link cannot hide the sentence around it. */
+function wordsOf(html) {
+    return normalize(html
+        .replace(/<[^>]*>/g, " ")
+        .replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, (entity) => ENTITIES[entity] ?? entity));
 }
 /** Zendesk's error code, when it sent a plain one, such as "Unauthorized" or "invalid_client". */
 function errorCode(body) {
@@ -638,9 +764,12 @@ function errorCode(body) {
     const code = body.error;
     return typeof code === "string" && /^[A-Za-z_]+$/.test(code) ? code : null;
 }
-function failure(result, what) {
+function answered(result) {
     const code = errorCode(result.body);
-    return new ZendeskError(`Zendesk answered ${result.status}${code ? ` (${code})` : ""}${what ? ` ${what}` : ""}.`);
+    return `Zendesk answered ${result.status}${code ? ` (${code})` : ""}`;
+}
+function failure(result) {
+    return new ZendeskError(`${answered(result)}.`, result.status);
 }
 function requireTicketId(ticketId) {
     if (!TICKET_ID.test(ticketId)) {
@@ -654,99 +783,142 @@ function createZendesk(options) {
     }
     const base = `https://${subdomain}.zendesk.com`;
     const { credentials } = options;
-    // Signed in once per run: a request for an access token is made the first time it is needed.
+    // Signed in once per run: with an OAuth client, a request for an access token is made the first time it is needed.
     let authorization = null;
-    async function signIn() {
-        if (authorization)
-            return authorization;
-        if (credentials.kind === "token") {
-            // Zendesk takes an API token as the password of "email/token".
-            authorization = `Basic ${Buffer.from(`${credentials.email}/token:${credentials.token}`).toString("base64")}`;
-            return authorization;
-        }
+    async function requestAccessToken(clientId, clientSecret) {
         const result = await (0, http_1.sendJson)(`${base}/oauth/tokens`, {
             method: "POST",
             headers: { Accept: "application/json", "Content-Type": "application/json" },
             body: JSON.stringify({
                 grant_type: "client_credentials",
-                client_id: credentials.clientId,
-                client_secret: credentials.clientSecret,
+                client_id: clientId,
+                client_secret: clientSecret,
                 scope: OAUTH_SCOPE,
             }),
-        }, { fetchImpl: options.fetchImpl, sleep: options.sleep });
+        }, 
+        // Asking twice is harmless: Zendesk then gives out a second token.
+        { fetchImpl: options.fetchImpl, sleep: options.sleep, retryTransportErrors: true });
         if (result.status < 200 || result.status >= 300) {
-            throw failure(result, "when asked for an access token");
+            throw new ZendeskAuthError(`${answered(result)} when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret.`, result.status);
         }
         const accessToken = result.body?.access_token;
         if (typeof accessToken !== "string" || !accessToken) {
-            throw new ZendeskError("Zendesk did not return an access token.");
+            throw new ZendeskAuthError("Zendesk did not return an access token.");
         }
         options.onAccessToken?.(accessToken);
         authorization = `Bearer ${accessToken}`;
-        return authorization;
     }
-    async function call(path, init = {}) {
-        const result = await (0, http_1.sendJson)(`${base}/api/v2${path}`, {
+    async function signIn() {
+        if (authorization)
+            return;
+        if (credentials.kind === "token") {
+            // Zendesk takes an API token as the password of "email/token".
+            authorization = `Basic ${Buffer.from(`${credentials.email}/token:${credentials.token}`).toString("base64")}`;
+            return;
+        }
+        await requestAccessToken(credentials.clientId, credentials.clientSecret);
+    }
+    /** One request to the Support API. Throws for every answer that is not a success. */
+    async function call(path, init = {}, retry = {}) {
+        const send = async () => (0, http_1.sendJson)(`${base}/api/v2${path}`, {
             ...init,
             headers: {
                 Accept: "application/json",
                 "Content-Type": "application/json",
-                Authorization: await signIn(),
+                Authorization: authorization,
                 ...init.headers,
             },
-        }, { fetchImpl: options.fetchImpl, sleep: options.sleep });
+        }, { fetchImpl: options.fetchImpl, sleep: options.sleep, ...retry });
+        await signIn();
+        let result = await send();
+        // An access token can run out during a long run. A refused request was not applied, so it is safe to send again.
+        if (result.status === 401 && credentials.kind === "oauth") {
+            authorization = null;
+            await signIn();
+            result = await send();
+        }
+        if (result.status === 401) {
+            const check = credentials.kind === "oauth"
+                ? "zendesk_client_id and zendesk_client_secret"
+                : "zendesk_email and zendesk_api_token";
+            throw new ZendeskAuthError(`${answered(result)}. Zendesk did not accept the sign-in. Check zendesk_subdomain, ${check}.`, result.status);
+        }
         if (result.status < 200 || result.status >= 300) {
             throw failure(result);
         }
         return result;
     }
-    return {
-        subdomain,
-        async comments(ticketId) {
-            requireTicketId(ticketId);
-            const comments = [];
-            let page = 1;
-            let url = `/tickets/${ticketId}/comments.json?per_page=100`;
-            while (url && page <= MAX_COMMENT_PAGES) {
-                const result = await call(url);
-                const list = result.body?.comments;
-                if (Array.isArray(list)) {
-                    for (const entry of list) {
-                        comments.push({
-                            body: normalize(entry?.body),
-                            plainBody: normalize(entry?.plain_body),
-                        });
-                    }
-                }
-                // Zendesk's next_page is an absolute address on the same account; anything else is ignored.
-                const next = result.body?.next_page;
-                url = typeof next === "string" && next.startsWith(`${base}/`) ? next.slice(base.length + "/api/v2".length) : null;
-                page += 1;
+    async function comments(ticketId) {
+        requireTicketId(ticketId);
+        const found = [];
+        let page = 1;
+        let url = `/tickets/${ticketId}/comments.json?per_page=100`;
+        while (url) {
+            if (page > MAX_COMMENT_PAGES) {
+                // The newest comments, where this action's note would be, are the ones not read.
+                throw new ZendeskError(`It has more comments than the action reads (${MAX_COMMENT_PAGES * 100}), so the action could not check for an existing note.`);
             }
-            return comments;
-        },
-        async hasNote(ticketId, sentence) {
-            const wanted = normalize(sentence);
-            const comments = await this.comments(ticketId);
-            return comments.some((comment) => (comment.plainBody && comment.plainBody.includes(wanted)) ||
-                (comment.body && comment.body.includes(wanted)));
-        },
-        async addInternalNote(ticketId, text) {
-            requireTicketId(ticketId);
-            await call(`/tickets/${ticketId}.json`, {
-                method: "PUT",
-                body: JSON.stringify({ ticket: { comment: { body: text, public: false } } }),
-            });
-        },
-        async addTag(ticketId, tag) {
-            requireTicketId(ticketId);
-            // This endpoint adds to the ticket's tags and leaves the existing ones in place.
-            await call(`/tickets/${ticketId}/tags.json`, {
-                method: "PUT",
-                body: JSON.stringify({ tags: [tag] }),
-            });
-        },
-    };
+            const result = await call(url);
+            const list = result.body?.comments;
+            if (Array.isArray(list)) {
+                for (const entry of list) {
+                    const body = typeof entry?.body === "string" ? entry.body : "";
+                    found.push({ body: normalize(body), words: wordsOf(body), plainBody: normalize(entry?.plain_body) });
+                }
+            }
+            // Zendesk's next_page is an absolute address on the same account; anything else is ignored.
+            const next = result.body?.next_page;
+            url =
+                typeof next === "string" && next.startsWith(`${base}/`)
+                    ? next.slice(base.length + "/api/v2".length)
+                    : null;
+            page += 1;
+        }
+        return found;
+    }
+    async function hasNote(ticketId, sentence, key) {
+        const wanted = normalize(sentence);
+        // The sentence as it was written is looked for first. Its start without the link comes second,
+        // for the case that Zendesk shows the link in another way. A tag or a pull request number cannot
+        // be extended by a space and a bracket, so that start names one change only.
+        const opening = `${normalize(key)} (`;
+        const all = await comments(ticketId);
+        return all.some((comment) => [comment.plainBody, comment.words].some((text) => text.includes(wanted) || text.includes(opening)));
+    }
+    async function addNoteOnce(ticketId, key, text) {
+        requireTicketId(ticketId);
+        for (let attempt = 1;; attempt += 1) {
+            if (await hasNote(ticketId, text, key))
+                return "already_noted";
+            try {
+                // A note is never sent twice on the word of a failed request alone: the answer may be lost after
+                // Zendesk added it. A rate limit is retried inside the request, because a refused request was not applied.
+                await call(`/tickets/${ticketId}.json`, {
+                    method: "PUT",
+                    body: JSON.stringify({ ticket: { comment: { body: text, public: false } } }),
+                }, { retryTransportErrors: false, retryServerErrors: false });
+                return "added";
+            }
+            catch (error) {
+                const answerLost = error instanceof http_1.TransportError ||
+                    (error instanceof ZendeskError && !(error instanceof ZendeskAuthError) && (error.status ?? 0) >= 500);
+                if (!answerLost || attempt >= NOTE_ATTEMPTS)
+                    throw error;
+                // The ticket is read again before the next try.
+                await options.sleep(Math.min(1000 * attempt, 5000));
+            }
+        }
+    }
+    async function addTag(ticketId, tag) {
+        requireTicketId(ticketId);
+        // This endpoint adds to the ticket's tags and leaves the existing ones in place. Adding a tag that is
+        // already there changes nothing, so this request is safe to repeat.
+        await call(`/tickets/${ticketId}/tags.json`, {
+            method: "PUT",
+            body: JSON.stringify({ tags: [tag] }),
+        });
+    }
+    return { subdomain, signIn, comments, hasNote, addNoteOnce, addTag };
 }
 
 
