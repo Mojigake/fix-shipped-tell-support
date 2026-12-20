@@ -1,0 +1,23 @@
+# Runs this action on this repository's own merged pull requests, in dry-run
+# mode. The log shows the notes the action would add. Zendesk and Slack are
+# not contacted, so no settings are needed.
+name: Dry run
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  dry-run:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+        with:
+          dry_run: true
+          zendesk_subdomain: octo

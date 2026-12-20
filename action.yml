@@ -1,0 +1,53 @@
+name: Fix shipped, tell support
+description: >-
+  Adds an internal Zendesk note to every ticket referenced by a merged pull
+  request or a published release, so support can tell the customer.
+  Optionally tags the ticket and posts one Slack message per run.
+author: Mojigake LLC
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  github_token:
+    description: >-
+      Token used to read the commit messages of the pull request. The workflow's
+      own token is enough.
+    default: ${{ github.token }}
+  zendesk_subdomain:
+    description: The Zendesk subdomain, which is the part before .zendesk.com.
+    required: true
+  zendesk_email:
+    description: The email address of a Zendesk agent or admin.
+    required: true
+  zendesk_api_token:
+    description: >-
+      The Zendesk API token that belongs to that email address. Pass it from a
+      secret.
+    required: true
+  slack_webhook_url:
+    description: >-
+      Optional Slack incoming webhook. When set, one message per run lists the
+      tickets and the links.
+    required: false
+  tag:
+    description: Tag to add to each ticket. Leave it empty to add no tag.
+    default: fix-shipped
+  dry_run:
+    description: >-
+      When true, print the notes without calling Zendesk or Slack. No Zendesk
+      credentials are needed for a dry run.
+    default: "false"
+  ticket_pattern:
+    description: >-
+      Optional regular expression that finds ticket references. Its first
+      capturing group must return the ticket number. The default finds
+      "ZD-12345", "zendesk #12345" and Zendesk ticket links.
+
+outputs:
+  tickets:
+    description: The ticket numbers found in this run, separated by commas.
+
+runs:
+  using: node24
+  main: dist/index.js

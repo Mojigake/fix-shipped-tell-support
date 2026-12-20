@@ -1,0 +1,37 @@
+{
+  "name": "fix-shipped-tell-support",
+  "version": "1.0.0",
+  "description": "GitHub Action that adds an internal Zendesk note to every ticket referenced by a merged pull request or a published release.",
+  "main": "dist/index.js",
+  "private": true,
+  "license": "MIT",
+  "author": "Mojigake LLC",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Mojigake/fix-shipped-tell-support.git"
+  },
+  "keywords": [
+    "github-actions",
+    "zendesk",
+    "slack",
+    "support"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc --project tsconfig.json",
+    "bundle": "npm run build && ncc build lib/index.js --out dist --license licenses.txt",
+    "test": "npm run build && node --test lib/__tests__/*.test.js",
+    "dry-run": "node scripts/dry-run.js",
+    "check-dist": "npm run bundle && git diff --exit-code dist"
+  },
+  "dependencies": {
+    "@actions/core": "^1.11.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@vercel/ncc": "^0.45.1",
+    "typescript": "^5.9.3"
+  }
+}

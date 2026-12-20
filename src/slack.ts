@@ -1,0 +1,82 @@
+/** One Slack message per run, through an incoming webhook. */
+
+import { FetchLike, Sleep, sendJson } from "./http";
+import { ShippedChange } from "./notes";
+
+export class SlackConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SlackConfigError";
+  }
+}
+
+export class SlackError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SlackError";
+  }
+}
+
+/** Returns the address unchanged when it is an https incoming webhook on hooks.slack.com. */
+export function validateSlackWebhook(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new SlackConfigError("slack_webhook_url is not a valid address.");
+  }
+  if (parsed.protocol !== "https:" || parsed.host !== "hooks.slack.com") {
+    throw new SlackConfigError("slack_webhook_url must be an https address on hooks.slack.com.");
+  }
+  return parsed.toString();
+}
+
+function ticketLink(ticketId: string, subdomain: string): string {
+  // A ticket number that starts with a zero would read as octal, so it keeps its "#".
+  const label = ticketId.startsWith("0") ? `#${ticketId}` : ticketId;
+  if (!subdomain) return label;
+  return `<https://${subdomain}.zendesk.com/agent/tickets/${ticketId}|${label}>`;
+}
+
+export interface SlackMessageParts {
+  change: ShippedChange;
+  repository: string;
+  ticketIds: string[];
+  /** Empty in a dry run without a subdomain; the tickets are then listed without links. */
+  subdomain: string;
+}
+
+/** The message for one run: what shipped, and the tickets that got the note. */
+export function buildSlackMessage(parts: SlackMessageParts): string {
+  const { change, repository, ticketIds, subdomain } = parts;
+  const what =
+    change.kind === "pull_request"
+      ? `Pull request <${change.link}|#${change.number}> merged`
+      : `Release <${change.link}|${change.tag}> published`;
+  const tickets = ticketIds.map((ticketId) => ticketLink(ticketId, subdomain)).join(", ");
+  return [
+    `Fix shipped in ${repository}`,
+    `${what}.`,
+    `Internal note added to: ${tickets}`,
+  ].join("\n");
+}
+
+/** Posts the message. Resolves when Slack accepts it, throws otherwise. */
+export async function postSlackMessage(
+  webhookUrl: string,
+  text: string,
+  dependencies: { fetchImpl: FetchLike; sleep: Sleep },
+): Promise<void> {
+  const result = await sendJson(
+    webhookUrl,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    },
+    dependencies,
+  );
+  if (result.status < 200 || result.status >= 300) {
+    throw new SlackError(`Slack answered ${result.status}.`);
+  }
+}

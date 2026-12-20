@@ -1,0 +1,26 @@
+name: Fix shipped, tell support
+
+on:
+  pull_request:
+    types: [closed]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  tell-support:
+    # Runs for a merged pull request, or for a published release.
+    if: github.event_name == 'release' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Mojigake/fix-shipped-tell-support@v1
+        with:
+          zendesk_subdomain: ${{ secrets.ZENDESK_SUBDOMAIN }}
+          zendesk_email: ${{ secrets.ZENDESK_EMAIL }}
+          zendesk_api_token: ${{ secrets.ZENDESK_API_TOKEN }}
+          # Optional:
+          # slack_webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          # dry_run: true

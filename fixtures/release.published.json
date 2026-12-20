@@ -1,0 +1,12 @@
+{
+  "action": "published",
+  "release": {
+    "tag_name": "v1.2.0",
+    "name": "Release 1.2.0",
+    "body": "## Fixes\n- Login loop (ZD-101)\n- Expired sessions, zendesk #102",
+    "html_url": "https://github.com/octo/widgets/releases/tag/v1.2.0"
+  },
+  "repository": {
+    "full_name": "octo/widgets"
+  }
+}

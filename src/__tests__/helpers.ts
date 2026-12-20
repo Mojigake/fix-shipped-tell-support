@@ -1,0 +1,171 @@
+import { FetchLike, Sleep } from "../http";
+import { RunContext, RunEvent, RunInputs, RunLogger } from "../run";
+
+/** One request the action made, with its parsed body. */
+export interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+export interface Reply {
+  /** Defaults to 200. */
+  status?: number;
+  body?: unknown;
+  headers?: Record<string, string>;
+}
+
+export type Router = (call: RecordedCall) => Reply | undefined;
+
+/** A fetch stand-in that records every request and answers from the router. */
+export function fakeFetch(router: Router = () => undefined): { fetchImpl: FetchLike; calls: RecordedCall[] } {
+  const calls: RecordedCall[] = [];
+  const fetchImpl: FetchLike = async (url, init) => {
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+    let body: unknown = null;
+    if (typeof init?.body === "string") {
+      try {
+        body = JSON.parse(init.body);
+      } catch {
+        body = init.body;
+      }
+    }
+    const call = { url, method: init?.method ?? "GET", headers, body };
+    calls.push(call);
+    const reply = router(call) ?? {};
+    const payload =
+      reply.body === undefined ? "" : typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body);
+    return new Response(payload, { status: reply.status ?? 200, headers: reply.headers });
+  };
+  return { fetchImpl, calls };
+}
+
+/** A sleep that waits for nothing and records what was asked of it. */
+export function recordingSleep(): { sleep: Sleep; delays: number[] } {
+  const delays: number[] = [];
+  const sleep: Sleep = async (milliseconds) => {
+    delays.push(milliseconds);
+  };
+  return { sleep, delays };
+}
+
+export interface LogLines {
+  info: string[];
+  warn: string[];
+  error: string[];
+}
+
+/** A logger that writes each line into a list the test can read. */
+export function recordingLogger(): { lines: LogLines; logger: RunLogger } {
+  const lines: LogLines = { info: [], warn: [], error: [] };
+  const logger: RunLogger = {
+    info: (message) => {
+      lines.info.push(message);
+    },
+    warn: (message) => {
+      lines.warn.push(message);
+    },
+    error: (message) => {
+      lines.error.push(message);
+    },
+  };
+  return { lines, logger };
+}
+
+export const TOKEN = "zd-secret-token";
+export const WEBHOOK = "https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXXXXXXXXXX";
+
+export const defaultInputs: RunInputs = {
+  githubToken: "github-secret-token",
+  zendeskSubdomain: "acme",
+  zendeskEmail: "agent@example.com",
+  zendeskApiToken: TOKEN,
+  slackWebhookUrl: "",
+  tag: "fix-shipped",
+  dryRun: false,
+  ticketPattern: "",
+};
+
+export interface Harness {
+  context: RunContext;
+  calls: RecordedCall[];
+  log: LogLines;
+  outputs: Record<string, string>;
+  delays: number[];
+}
+
+export function harness(router: Router = () => undefined): Harness {
+  const { fetchImpl, calls } = fakeFetch(router);
+  const { sleep, delays } = recordingSleep();
+  const { lines: log, logger } = recordingLogger();
+  const outputs: Record<string, string> = {};
+  const context: RunContext = {
+    repository: "acme/api",
+    apiUrl: "https://api.github.com",
+    log: logger,
+    setOutput: (name, value) => {
+      outputs[name] = value;
+    },
+    fetchImpl,
+    sleep,
+  };
+  return { context, calls, log, outputs, delays };
+}
+
+export function mergedPullRequestEvent(
+  pullRequest: Partial<{ title: string; body: string; merged: boolean; number: number; html_url: string }> = {},
+): RunEvent {
+  return {
+    name: "pull_request",
+    payload: {
+      action: "closed",
+      pull_request: {
+        number: 123,
+        title: "Fix the login loop",
+        body: "",
+        merged: true,
+        html_url: "https://github.com/acme/api/pull/123",
+        ...pullRequest,
+      },
+    },
+  };
+}
+
+export function releaseEvent(
+  release: Partial<{ tag_name: string; name: string; body: string; html_url: string }> = {},
+): RunEvent {
+  return {
+    name: "release",
+    payload: {
+      action: "published",
+      release: {
+        tag_name: "v1.2.0",
+        name: "",
+        body: "",
+        html_url: "https://github.com/acme/api/releases/tag/v1.2.0",
+        ...release,
+      },
+    },
+  };
+}
+
+export const COMMITS_URL = "https://api.github.com/repos/acme/api/pulls/123/commits?per_page=100";
+export const ZENDESK = "https://acme.zendesk.com/api/v2";
+
+export function commentsUrl(ticketId: string): string {
+  return `${ZENDESK}/tickets/${ticketId}/comments.json?per_page=100`;
+}
+
+/** Serves the pull request's commit messages, as many as the list has. */
+export function commitsReply(messages: string[]): Reply {
+  return { body: messages.map((message) => ({ commit: { message } })) };
+}
+
+/** The recorded requests whose address contains the given text and, if given, whose method matches. */
+export function callsTo(calls: RecordedCall[], urlPart: string, method?: string): RecordedCall[] {
+  return calls.filter((call) => call.url.includes(urlPart) && (method === undefined || call.method === method));
+}

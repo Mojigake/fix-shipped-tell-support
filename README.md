@@ -1,0 +1,141 @@
+# Fix shipped, tell support
+
+A GitHub Action for teams whose engineering work is tracked in Zendesk tickets. When a pull request merges, or a release publishes, it finds the tickets the work mentions and adds an **internal note** to each one, so the agent who owns the ticket knows the fix is out and can tell the customer.
+
+- **Pull request merged:** `Fix merged in acme/api#123 (https://github.com/acme/api/pull/123). Let the customer know.`
+- **Release published:** `Fix released in v1.2.0 (https://github.com/acme/api/releases/tag/v1.2.0). Let the customer know.`
+
+It can also tag the ticket (`fix-shipped` by default) and post one Slack message per run listing the tickets and the links. It never writes a public reply, and its logs never contain your Zendesk token or the contents of a ticket.
+
+## Quick start
+
+About two minutes.
+
+**1. Add the workflow.** In the repository that ships the fixes, create `.github/workflows/fix-shipped.yml`:
+
+```yaml
+name: Fix shipped, tell support
+
+on:
+  pull_request:
+    types: [closed]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  tell-support:
+    # Runs for a merged pull request, or for a published release.
+    if: github.event_name == 'release' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Mojigake/fix-shipped-tell-support@v1
+        with:
+          zendesk_subdomain: ${{ secrets.ZENDESK_SUBDOMAIN }}
+          zendesk_email: ${{ secrets.ZENDESK_EMAIL }}
+          zendesk_api_token: ${{ secrets.ZENDESK_API_TOKEN }}
+          # Optional:
+          # slack_webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          # dry_run: true
+```
+
+**2. Add three repository secrets** under *Settings → Secrets and variables → Actions*.
+
+| Secret | Value |
+| --- | --- |
+| `ZENDESK_SUBDOMAIN` | `acme`, for `acme.zendesk.com` |
+| `ZENDESK_EMAIL` | The email address of an agent or an admin |
+| `ZENDESK_API_TOKEN` | An API token for that person: in Zendesk, *Admin Center → Apps and integrations → APIs → Zendesk API → Add API token* |
+
+**3. Merge a pull request that mentions a ticket**, for example `Fix login loop ZD-12345`. The note appears on ticket 12345 a few seconds later.
+
+To watch it first, set `dry_run: true`. The run then prints the notes it would add and contacts neither Zendesk nor Slack, so a dry run needs no Zendesk settings.
+
+## Which references it finds
+
+The action reads the pull request's title, body and commit messages, or the release's name and notes. It recognises three ways of writing a ticket:
+
+| You write | Ticket |
+| --- | --- |
+| `ZD-12345` | 12345 |
+| `zendesk #12345` (any letter case, with or without the space) | 12345 |
+| `https://acme.zendesk.com/agent/tickets/12345` or `https://acme.zendesk.com/hc/requests/12345` | 12345 |
+
+A plain `#12345` is left alone, so it does not collide with GitHub issue numbers.
+
+**Your own pattern.** If your tickets look different, for example on a support address of your own domain, set `ticket_pattern`. Its first capturing group must return the ticket number:
+
+```yaml
+          ticket_pattern: 'support\.example\.com/tickets/(\d+)'
+```
+
+The pattern replaces the default, it does not add to it. One run updates at most 50 tickets; a pattern that matches more stops the run before anything is written.
+
+## Inputs
+
+| Input | Required | Description |
+| --- | --- | --- |
+| `zendesk_subdomain` | Yes | The part before `.zendesk.com`. |
+| `zendesk_email` | Yes | The email address of an agent or an admin. |
+| `zendesk_api_token` | Yes | The Zendesk API token that belongs to that address. Pass it from a secret. |
+| `slack_webhook_url` | No | A Slack incoming webhook. When set, one message per run lists the tickets and the links. |
+| `tag` | No | Tag to add to each ticket. Default: `fix-shipped`. Leave it empty to add no tag. |
+| `dry_run` | No | `true` prints the notes without calling Zendesk or Slack. Default: `false`. |
+| `ticket_pattern` | No | A regular expression that replaces the default ways of writing a ticket. |
+| `github_token` | No | Used to read the commit messages. The workflow's own token is enough. |
+
+## Output
+
+| Output | Description |
+| --- | --- |
+| `tickets` | The ticket numbers found in this run, separated by commas. |
+
+## Re-running is safe
+
+Before writing to a ticket, the action reads the ticket's comments. If one already contains `Fix merged in acme/api#123 (…)` for this pull request, or `Fix released in v1.2.0 (…)` for this release, the ticket is skipped. So you can re-run a failed job, or edit a pull request to add a ticket reference, without leaving duplicate notes. A release always gets its own note, because "merged" and "released" are different news.
+
+## Slack
+
+With `slack_webhook_url` set, each run posts one message to that channel, for the tickets that were updated:
+
+```
+Fix shipped in acme/api
+Pull request #123 merged.
+Internal note added to: 101, 102, 103
+```
+
+Each ticket number links to the ticket, and the pull request or release links to GitHub. A run that finds no tickets posts nothing. The address must be an `https` incoming webhook on `hooks.slack.com`.
+
+## What it will not do
+
+- **Write a public reply.** Every note is sent as internal. There is no input that can change that.
+- **Log secrets or ticket contents.** The token and the webhook address are masked in the log. The log names ticket numbers and the text of the note it added, and nothing else from the ticket. The pull request's text and commit messages are read and not logged.
+- **Run on someone else's pull request.** GitHub does not pass secrets to `pull_request` runs from forks. Use the action in the repository that ships the fixes.
+
+## Development
+
+```bash
+npm install
+npm test          # compile, then run the unit tests against fake Zendesk, Slack and GitHub endpoints
+npm run bundle    # rebuild dist/index.js; commit the result
+npm run dry-run   # run the built action on sample events, without contacting any service
+```
+
+The action itself is TypeScript in `src/`, bundled into `dist/index.js` so that workflows do not need an install step.
+
+## Why
+
+When a fix ships, the customer who reported it often hears about it late, or not at all. The people who know, engineering, and the people who talk to the customer, support, work in different tools. The question comes up regularly in support communities, for example [*How do you notify customers when fixes are released (or deployed)?*](https://community.atlassian.com/forums/Jira-Service-Management/How-do-you-notify-customers-when-fixes-are-released-or-deployed/qaq-p/2179451) on the Atlassian Community.
+
+This action closes that gap where it is cheapest: at the moment of the merge or the release, it leaves a note on the ticket the agent already has open. Nothing new to remember, nothing to forward.
+
+## License
+
+[MIT](LICENSE)
+
+---
+
+Made by IO Spoke (https://iospoke.com), escalation management for support and CS teams.
