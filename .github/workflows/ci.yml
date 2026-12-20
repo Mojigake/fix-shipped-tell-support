@@ -18,6 +18,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      # Fails on a workflow file GitHub would reject, before a merge shows it.
+      - run: |
+          ruby -ryaml -e '
+            Dir["examples/*.yml", "action.yml"].concat(Dir[".github/workflows/*.yml"]).each do |file|
+              YAML.safe_load(File.read(file), aliases: true) or abort("empty file #{file}")
+              puts("ok #{file}")
+            end'
       - run: npm test
       # Fails when dist/ does not match the source.
       - run: npm run check-dist
