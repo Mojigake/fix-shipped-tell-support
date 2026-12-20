@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -32,6 +32,13 @@ const apiOrigin = new Promise<string>((done) => {
 });
 after(() => new Promise<void>((done) => server.close(() => done())));
 
+// One folder for the event files; it is removed when the tests are over.
+const events = mkdtempSync(join(tmpdir(), "fix-shipped-"));
+after(() => {
+  rmSync(events, { recursive: true, force: true });
+  return new Promise<void>((done) => server.close(() => done()));
+});
+
 /** A "pull request closed" event. The head is in the repository itself, or in a fork. */
 function writeEvent(headRepository: string): string {
   const event = {
@@ -46,10 +53,11 @@ function writeEvent(headRepository: string): string {
     },
     repository: { full_name: "acme/api" },
   };
-  const file = join(mkdtempSync(join(tmpdir(), "fix-shipped-")), "event.json");
+  const file = join(events, `event-${++written}.json`);
   writeFileSync(file, JSON.stringify(event));
   return file;
 }
+let written = 0;
 
 async function runAction(env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> {
   const child = spawn(process.execPath, [entry], { env: { PATH: process.env.PATH, ...env } });
@@ -171,7 +179,7 @@ test("a merged pull request from a fork, in a run GitHub gave no secrets, ends w
     INPUT_ZENDESK_SUBDOMAIN: "acme",
   });
   assert.equal(result.code, 0, result.out + result.err);
-  assert.ok(result.out.includes("::warning::This pull request comes from a fork."));
+  assert.ok(result.out.includes("::warning::This pull request comes from a fork,"));
   assert.ok(result.out.includes("::set-output name=tickets::"));
   // It stops before asking GitHub for anything.
   assert.equal(asked.length, askedBefore);

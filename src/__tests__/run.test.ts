@@ -17,6 +17,7 @@ import {
   oauthInputs,
   mergedPullRequestEvent,
   releaseEvent,
+  tagUrl,
   type RecordedCall,
   type Reply,
   type Router,
@@ -412,7 +413,7 @@ test("a tag that could not be added in one run is tried again in the next", asyn
   const first = harness(standardRouter({ commits: ["ZD-101"], tagStatus: 503 }));
   await run(defaultInputs, mergedPullRequestEvent(), first.context);
   assert.equal(callsTo(first.calls, "/tags.json").length, 3);
-  assert.match(first.log.warn.join("\n"), /The tag "fix-shipped" was not added\./);
+  assert.match(first.log.warn.join("\n"), /The tag "fix-shipped" was not confirmed\./);
 
   // The second run finds the note from the first one, and still tries the tag.
   const second = harness(
@@ -433,7 +434,9 @@ test("a failing tag is a warning, after the retries, and does not fail the run",
   await run(defaultInputs, mergedPullRequestEvent(), h.context);
   assert.equal(callsTo(h.calls, "/tags.json").length, 3);
   assert.deepEqual(h.delays, [1000, 2000]);
-  assert.deepEqual(h.log.warn, ['Ticket 101: Zendesk answered 503. The tag "fix-shipped" was not added.']);
+  assert.deepEqual(h.log.warn, [
+    'Ticket 101: Zendesk answered 503. The tag "fix-shipped" was not confirmed. Running the job again adds it if it is missing.',
+  ]);
 });
 
 test("a failing Slack message is a warning and does not fail the run", async () => {
@@ -501,7 +504,7 @@ test("a note whose answer was lost is not sent again until the ticket has been r
     // Read, write, read again, write again, tag.
     ["GET", "PUT", "GET", "PUT", "PUT"],
   );
-  assert.deepEqual(h.delays, [1000]);
+  assert.deepEqual(h.delays, [2000]);
   assert.ok(h.log.info.includes("Ticket 101: internal note added."));
   assert.deepEqual(h.log.error, []);
 });
@@ -574,10 +577,185 @@ test("a sign-in Zendesk refuses stops the run at the first ticket", async () => 
   const h = harness(standardRouter({ commits: ["ZD-101 and ZD-102"], apiStatus: 401 }));
   await assert.rejects(
     run(defaultInputs, mergedPullRequestEvent(), h.context),
-    (error: unknown) => error instanceof ActionError && error.message === SIGN_IN_REFUSED_TOKEN,
+    (error: unknown) =>
+      error instanceof ActionError &&
+      error.message === `${SIGN_IN_REFUSED_TOKEN} 2 of 2 ticket(s) were not updated: 101, 102.`,
   );
   assert.equal(callsTo(h.calls, "/api/v2/").length, 1);
-  assert.deepEqual(h.log.error, []);
+  assert.deepEqual(h.log.error, [
+    "Ticket 101: Zendesk answered 401 (Unauthorized). Zendesk did not accept the sign-in. Check zendesk_subdomain, zendesk_email and zendesk_api_token. It was not updated.",
+    "Ticket 102: not tried, because the run stopped at an earlier ticket.",
+  ]);
+});
+
+test("a sign-in that stops being accepted after the first ticket ends the run, and Slack still hears what was done", async () => {
+  let refused = false;
+  const h = harness(
+    standardRouter({
+      commits: ["ZD-101 and ZD-102 and ZD-103"],
+      extra: (call) => {
+        if (refused && call.url.startsWith(`${ZENDESK}/`)) return { status: 401, body: { error: "Unauthorized" } };
+        if (call.url === tagUrl("101")) refused = true;
+        return undefined;
+      },
+    }),
+  );
+  await assert.rejects(
+    run({ ...defaultInputs, slackWebhookUrl: WEBHOOK }, mergedPullRequestEvent(), h.context),
+    (error: unknown) =>
+      error instanceof ActionError &&
+      error.message === `${SIGN_IN_REFUSED_TOKEN} 2 of 3 ticket(s) were not updated: 102, 103.`,
+  );
+  assert.deepEqual(
+    noteCalls(h.calls).map((call) => call.url),
+    [noteUrl("101")],
+  );
+  assert.equal(
+    slackText(h.calls),
+    [
+      "Fix shipped in acme/api",
+      "Pull request <https://github.com/acme/api/pull/123|#123> merged.",
+      "Internal note added to: <https://acme.zendesk.com/agent/tickets/101|101>",
+      "Could not be updated: <https://acme.zendesk.com/agent/tickets/102|102>, <https://acme.zendesk.com/agent/tickets/103|103>",
+    ].join("\n"),
+  );
+});
+
+test("a rate limit that outlasts the waiting stops the run instead of costing that wait for every ticket", async () => {
+  const slow = harness(
+    standardRouter({
+      commits: ["ZD-101 and ZD-102 and ZD-103"],
+      extra: (call) =>
+        call.url === commentsUrl("102") ? { status: 429, headers: { "retry-after": "1" } } : undefined,
+    }),
+  );
+  await assert.rejects(
+    run(defaultInputs, mergedPullRequestEvent(), slow.context),
+    (error: unknown) =>
+      error instanceof ActionError &&
+      error.message ===
+        "Zendesk answered 429 again after the action waited as it was asked. No further ticket was tried. Run the job again later. 2 of 3 ticket(s) were not updated: 102, 103.",
+  );
+  // The waits before giving up on the second ticket, each as long as Zendesk asked, and none for the third.
+  assert.deepEqual(slow.delays, [1000, 1000]);
+  assert.equal(callsTo(slow.calls, "/tickets/102/comments.json").length, 3);
+  assert.equal(callsTo(slow.calls, "/tickets/103").length, 0);
+  assert.deepEqual(
+    noteCalls(slow.calls).map((call) => call.url),
+    [noteUrl("101")],
+  );
+  assert.ok(slow.log.error.includes("Ticket 102: Zendesk answered 429. It was not updated."));
+  assert.ok(slow.log.error.includes("Ticket 103: not tried, because the run stopped at an earlier ticket."));
+});
+
+test("a note whose answer was lost three times is reported as uncertain, not as missing", async () => {
+  const h = harness(
+    standardRouter({
+      commits: ["ZD-101 and ZD-102"],
+      extra: (call) => (call.url === noteUrl("101") && call.method === "PUT" ? { status: 504, body: {} } : undefined),
+    }),
+  );
+  await assert.rejects(
+    run({ ...defaultInputs, slackWebhookUrl: WEBHOOK }, mergedPullRequestEvent(), h.context),
+    (error: unknown) =>
+      error instanceof ActionError &&
+      error.message === "1 of 2 ticket(s) could not be updated: 101. See the errors above.",
+  );
+  // Three tries for the note, each after its own read of the ticket.
+  assert.equal(callsTo(h.calls, noteUrl("101"), "PUT").length, 3);
+  assert.equal(callsTo(h.calls, "/tickets/101/comments.json").length, 3);
+  assert.deepEqual(h.delays, [2000, 4000]);
+  assert.deepEqual(h.log.error, [
+    "Ticket 101: Zendesk answered 504. The answer was lost, so the note may or may not be on the ticket. Run the job again to check; it adds nothing twice.",
+  ]);
+  assert.equal(
+    slackText(h.calls),
+    [
+      "Fix shipped in acme/api",
+      "Pull request <https://github.com/acme/api/pull/123|#123> merged.",
+      "Internal note added to: <https://acme.zendesk.com/agent/tickets/102|102>",
+      "May have the note, check: <https://acme.zendesk.com/agent/tickets/101|101>",
+    ].join("\n"),
+  );
+});
+
+test("a reply that only quotes the wording is not taken for the note", async () => {
+  const h = harness(
+    standardRouter({
+      comments: {
+        "101": [
+          {
+            plain_body:
+              "Closing for now. Fix merged in acme/api#123 (https://github.com/acme/api/pull/123). Let the customer know.",
+          },
+        ],
+        "55": [{ plain_body: "Fix released in v1.2.0, canary only. Full release next week." }],
+      },
+    }),
+  );
+  await run(defaultInputs, mergedPullRequestEvent({ title: "Fix ZD-101" }), h.context);
+  await run(defaultInputs, releaseEvent({ body: "Fixes ZD-55" }), h.context);
+  // Both tickets get the note: neither comment is one of this action's notes.
+  assert.deepEqual(
+    noteCalls(h.calls).map((call) => call.url),
+    [noteUrl("101"), noteUrl("55")],
+  );
+});
+
+test("a pull request Dependabot opened gets no secrets either, and ends the same way as one from a fork", async () => {
+  const noSignIn = {
+    ...defaultInputs,
+    zendeskEmail: "",
+    zendeskApiToken: "",
+    zendeskClientId: "",
+    zendeskClientSecret: "",
+  };
+  const h = harness(standardRouter({ commits: ["ZD-101"] }));
+  await run(noSignIn, mergedPullRequestEvent({ title: "Fix ZD-101" }, { author: "dependabot[bot]" }), h.context);
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(h.log.warn, [
+    "This pull request comes from Dependabot, so GitHub passed no secrets to this run. There is no way to sign in to Zendesk. Nothing was added.",
+  ]);
+});
+
+test("a head that names no repository counts as a fork; no head at all does not", async () => {
+  const noSignIn = {
+    ...defaultInputs,
+    zendeskEmail: "",
+    zendeskApiToken: "",
+    zendeskClientId: "",
+    zendeskClientSecret: "",
+  };
+  const deletedFork = harness(standardRouter({ commits: ["ZD-101"] }));
+  await run(noSignIn, mergedPullRequestEvent({ title: "Fix ZD-101", headRepositoryMissing: true }), deletedFork.context);
+  assert.equal(deletedFork.calls.length, 0);
+  assert.match(deletedFork.log.warn.join("\n"), /comes from a fork/);
+
+  const notGithubsEvent = harness(standardRouter({ commits: ["ZD-101"] }));
+  await assert.rejects(
+    run(noSignIn, mergedPullRequestEvent({ title: "Fix ZD-101", withoutHead: true }), notGithubsEvent.context),
+    (error: unknown) => error instanceof ActionError && /^Sign in to Zendesk with/.test(error.message),
+  );
+});
+
+test("a very long comment costs little time", async () => {
+  const h = harness(
+    standardRouter({
+      commits: ["ZD-101"],
+      comments: {
+        "101": [
+          { body: "<".repeat(200000) },
+          { body: `>><<${"<".repeat(200000)}>>` },
+          { body: `>>${"a".repeat(300000)}<` },
+          { plain_body: "An earlier reply" },
+        ],
+      },
+    }),
+  );
+  const started = Date.now();
+  await run(defaultInputs, mergedPullRequestEvent(), h.context);
+  assert.ok(Date.now() - started < 5000, "reading the comments takes seconds, not minutes");
+  assert.ok(h.log.info.includes("Ticket 101: internal note added."));
 });
 
 test("more tickets than the limit stop the run before Zendesk is contacted", async () => {
@@ -644,7 +822,7 @@ test("a pull request from a fork, in a run GitHub gave no secrets, ends with a w
   assert.equal(h.calls.length, 0);
   assert.deepEqual(h.outputs, { tickets: "" });
   assert.deepEqual(h.log.warn, [
-    "This pull request comes from a fork. GitHub passes no secrets to such a run, so there is no way to sign in to Zendesk. Nothing was added.",
+    "This pull request comes from a fork, so GitHub passed no secrets to this run. There is no way to sign in to Zendesk. Nothing was added.",
   ]);
 });
 
@@ -717,7 +895,7 @@ test("a refused access token stops the run before any ticket is read", async () 
     (error: unknown) =>
       error instanceof ActionError &&
       error.message ===
-        "Zendesk answered 401 (invalid_client) when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret. No ticket was changed.",
+        "Zendesk answered 401 (invalid_client) when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret, and that the OAuth client allows the scopes \"tickets:read\" and \"tickets:write\". No ticket was changed.",
   );
   assert.equal(callsTo(h.calls, "/api/v2/").length, 0);
   assert.equal(callsTo(h.calls, "/oauth/tokens").length, 1);
@@ -766,7 +944,7 @@ test("a sign-in that stays refused after a new access token stops the run", asyn
     (error: unknown) =>
       error instanceof ActionError &&
       error.message ===
-        "Zendesk answered 401 (Unauthorized). Zendesk did not accept the sign-in. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret. No further ticket was tried.",
+        "Zendesk answered 401 (Unauthorized). Zendesk did not accept the sign-in. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret. No further ticket was tried. 2 of 2 ticket(s) were not updated: 101, 102.",
   );
   assert.equal(callsTo(h.calls, "/oauth/tokens").length, 2);
   // The same first request, twice.
