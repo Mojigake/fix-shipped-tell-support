@@ -292,7 +292,7 @@ function describeChange(change) {
 
 /** What the action does on one event, written without the Actions toolkit so that it is easy to test. */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.ZendeskError = exports.ZendeskConfigError = exports.ZendeskAuthError = exports.TransportError = exports.ActionError = exports.MAX_TICKETS_PER_RUN = void 0;
+exports.ZendeskUnconfirmedError = exports.ZendeskError = exports.ZendeskConfigError = exports.ZendeskAuthError = exports.TransportError = exports.ActionError = exports.MAX_TICKETS_PER_RUN = void 0;
 exports.run = run;
 const github_1 = __nccwpck_require__(6681);
 const http_1 = __nccwpck_require__(5978);
@@ -304,6 +304,7 @@ const zendesk_1 = __nccwpck_require__(964);
 Object.defineProperty(exports, "ZendeskAuthError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskAuthError; } }));
 Object.defineProperty(exports, "ZendeskConfigError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskConfigError; } }));
 Object.defineProperty(exports, "ZendeskError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskError; } }));
+Object.defineProperty(exports, "ZendeskUnconfirmedError", ({ enumerable: true, get: function () { return zendesk_1.ZendeskUnconfirmedError; } }));
 exports.MAX_TICKETS_PER_RUN = 50;
 /** The run cannot finish and the workflow should fail. */
 class ActionError extends Error {
@@ -534,9 +535,10 @@ async function run(inputs, event, context) {
             if (stopped) {
                 log.error(`Ticket ${ticketId}: ${describe(error)} It was not updated.`);
             }
-            else if ((0, zendesk_1.answerWasLost)(error)) {
+            else if (error instanceof zendesk_1.ZendeskUnconfirmedError) {
+                // The message says itself that the note may or may not be on the ticket.
                 uncertain.push(ticketId);
-                log.error(`Ticket ${ticketId}: ${describe(error)} The answer was lost, so the note may or may not be on the ticket. Run the job again to check; it adds nothing twice.`);
+                log.error(`Ticket ${ticketId}: ${describe(error)}`);
             }
             else {
                 failed.push(ticketId);
@@ -771,7 +773,7 @@ function findTicketIds(texts, pattern) {
 
 /** The Zendesk calls the action makes. Every comment it writes is an internal note. */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.TransportError = exports.ZendeskAuthError = exports.ZendeskError = exports.ZendeskConfigError = void 0;
+exports.TransportError = exports.ZendeskUnconfirmedError = exports.ZendeskAuthError = exports.ZendeskError = exports.ZendeskConfigError = void 0;
 exports.answerWasLost = answerWasLost;
 exports.createZendesk = createZendesk;
 const http_1 = __nccwpck_require__(5978);
@@ -810,6 +812,14 @@ class ZendeskAuthError extends ZendeskError {
     }
 }
 exports.ZendeskAuthError = ZendeskAuthError;
+/** A note was sent and its answer was lost. The note may or may not be on the ticket. */
+class ZendeskUnconfirmedError extends ZendeskError {
+    constructor(message, status = null) {
+        super(message, status);
+        this.name = "ZendeskUnconfirmedError";
+    }
+}
+exports.ZendeskUnconfirmedError = ZendeskUnconfirmedError;
 /**
  * True when Zendesk may have applied a write without its answer coming back:
  * the connection failed, or Zendesk answered with a server error. Such a write
@@ -895,6 +905,10 @@ function createZendesk(options) {
         // Asking twice is harmless: Zendesk then gives out a second token.
         { fetchImpl: options.fetchImpl, sleep: options.sleep, retryTransportErrors: true });
         if (result.status < 200 || result.status >= 300) {
+            if (result.status === 429 || result.status >= 500) {
+                // Nothing is wrong with the settings here. Saying so would send the reader after the wrong thing.
+                throw new ZendeskError(`${answered(result)} when asked for an access token. Run the job again later.`, result.status);
+            }
             throw new ZendeskAuthError(`${answered(result)} when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret, and that the OAuth client allows the scopes "tickets:read" and "tickets:write".`, result.status);
         }
         const accessToken = result.body?.access_token;
@@ -962,29 +976,51 @@ function createZendesk(options) {
                     found.push({ body: normalize(body), words: wordsOf(body), plainBody: normalize(entry?.plain_body) });
                 }
             }
-            // Zendesk's next_page is an absolute address on the same account; anything else is ignored.
             const next = result.body?.next_page;
-            url =
-                typeof next === "string" && next.startsWith(`${base}/`)
-                    ? next.slice(base.length + "/api/v2".length)
-                    : null;
+            if (typeof next !== "string" || !next) {
+                url = null;
+            }
+            else {
+                // Zendesk's next_page is an address on the same account. Any other address means this action
+                // cannot be sure it has read the whole ticket, so it stops rather than risk a second note.
+                let parsed;
+                try {
+                    parsed = new URL(next);
+                }
+                catch {
+                    parsed = new URL("about:invalid");
+                }
+                if (`${parsed.protocol}//${parsed.host.toLowerCase()}` !== base || !parsed.pathname.startsWith("/api/v2/")) {
+                    throw new ZendeskError("Zendesk named the next comments page on an address this action does not know, so it could not check for an existing note.");
+                }
+                // The path without the part that every request to the Support API starts with.
+                url = `${parsed.pathname.slice("/api/v2".length)}${parsed.search}`;
+            }
             page += 1;
         }
         return found;
     }
-    async function hasNote(ticketId, key) {
-        // A note of this action always starts with the key and a bracket, so a comment counts only when it
-        // starts that way. An agent's reply that quotes the wording does not count. A tag or a pull request
-        // number cannot be extended by a space and a bracket, so that start names one change only.
+    async function hasNote(ticketId, key, text) {
+        // A note of this action starts with the key and a bracket, so a comment counts when it starts that
+        // way. A comment that holds the whole note somewhere else counts too, for the case that something
+        // is put in front of the text. An agent's reply that only quotes the wording does not count.
+        // A tag or a pull request number cannot be extended by a space and a bracket, so the start names one change only.
         const opening = `${normalize(key)} (`;
+        const whole = normalize(text);
         const all = await comments(ticketId);
-        return all.some((comment) => [comment.plainBody, comment.words].some((text) => text.startsWith(opening)));
+        return all.some((comment) => [comment.plainBody, comment.words].some((words) => words.startsWith(opening) || words.includes(whole)));
+    }
+    /** The error for a note that was sent and whose answer was lost. */
+    function unconfirmed(cause, whatHappened) {
+        const reason = cause instanceof Error ? cause.message : "The request did not complete";
+        return new ZendeskUnconfirmedError(`${reason} ${whatHappened}, so the note may or may not be on the ticket. Run the job again to check; it adds nothing twice.`, cause instanceof ZendeskError ? cause.status : null);
     }
     async function addNoteOnce(ticketId, key, text) {
         requireTicketId(ticketId);
+        // This read comes before any write. When it fails, nothing was sent, and the ticket is simply reported.
+        if (await hasNote(ticketId, key, text))
+            return "already_noted";
         for (let attempt = 1;; attempt += 1) {
-            if (await hasNote(ticketId, key))
-                return "already_noted";
             try {
                 // A note is never sent twice on the word of a failed request alone: the answer may be lost after
                 // Zendesk added it. A rate limit is retried inside the request, because a refused request was not applied.
@@ -995,10 +1031,22 @@ function createZendesk(options) {
                 return "added";
             }
             catch (error) {
-                if (!answerWasLost(error) || attempt >= NOTE_ATTEMPTS)
+                if (!answerWasLost(error))
                     throw error;
+                if (attempt >= NOTE_ATTEMPTS)
+                    throw unconfirmed(error, "The answer was lost");
                 // The ticket is read again before the next try, after a moment in which Zendesk can show the note.
                 await options.sleep(NOTE_RETRY_DELAYS_MS[Math.min(attempt - 1, NOTE_RETRY_DELAYS_MS.length - 1)]);
+                try {
+                    if (await hasNote(ticketId, key, text))
+                        return "already_noted";
+                }
+                catch (error) {
+                    // A sign-in or rate-limit problem stops the whole run, so it is passed on as it is.
+                    if (error instanceof ZendeskAuthError || (error instanceof ZendeskError && error.status === 429))
+                        throw error;
+                    throw unconfirmed(error, "The answer to the note was lost, and the ticket could not be read afterwards");
+                }
             }
         }
     }

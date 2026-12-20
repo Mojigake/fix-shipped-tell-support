@@ -42,7 +42,7 @@ jobs:
           # dry_run: true
 ```
 
-**2. Create an OAuth client in Zendesk.** In Zendesk, open *Admin Center → Apps and integrations → APIs → OAuth clients* and click **Add OAuth client**. Give it a name such as `fix-shipped`, set the client kind to **Confidential**, and save. Zendesk shows an **Identifier** and a **Secret**. Copy both; the secret is shown only once.
+**2. Create an OAuth client in Zendesk.** In Zendesk, open *Admin Center → Apps and integrations → APIs → OAuth clients* and click **Add OAuth client**. Give it a name such as `fix-shipped`, set the client kind to **Confidential**, and save. If the form has *Allowed scopes*, keep `tickets:read` and `tickets:write` in it. Zendesk shows an **Identifier** and a **Secret**. Copy both; the secret is shown only once.
 
 **3. Add three repository secrets** under *Settings → Secrets and variables → Actions*.
 
@@ -52,7 +52,7 @@ jobs:
 | `ZENDESK_CLIENT_ID` | The OAuth client's Identifier |
 | `ZENDESK_CLIENT_SECRET` | The OAuth client's Secret |
 
-**4. Merge a pull request that mentions a ticket**, for example `Fix login loop ZD-12345`. The note appears on ticket 12345 a few seconds later.
+**4. Merge a pull request that mentions a ticket**, for example `Fix login loop ZD-12345`. The note appears on ticket 12345 a few seconds later. For the first run, name a test ticket, so that you see the note land before it matters.
 
 To watch it first, set `dry_run: true`. The run then prints the notes it would add and contacts neither Zendesk nor Slack, so a dry run needs no Zendesk settings.
 
@@ -102,7 +102,7 @@ The pattern replaces the default, it does not add to it. Keep it simple: it runs
 | `tag` | Optional. Tag to add to each ticket. Default: `fix-shipped`. Leave it empty to add no tag. |
 | `dry_run` | Optional. `true` prints the notes without calling Zendesk or Slack. Default: `false`. |
 | `ticket_pattern` | Optional. A regular expression that replaces the default ways of writing a ticket. |
-| `github_token` | Optional. Used to read the commit messages. The workflow's own token is enough. |
+| `github_token` | Optional. Used to read the commit messages. The workflow's own token is enough, with the `pull-requests: read` permission the example grants. |
 
 A real run needs the subdomain and one complete way of signing in. If either is missing, the run stops before it contacts anyone and says what to add.
 
@@ -114,7 +114,7 @@ A real run needs the subdomain and one complete way of signing in. If either is 
 
 ## Re-running is safe
 
-Before writing to a ticket, the action reads the ticket's comments. If one already starts with `Fix merged in acme/api#123 (…)` for this pull request, or `Fix released in v1.2.0 (…)` for this release, the ticket is left alone and only its tag is added, if it is missing. So you can re-run a failed job without leaving duplicate notes. A release always gets its own note, because "merged" and "released" are different news.
+Before writing to a ticket, the action reads the ticket's comments. If one already starts with `Fix merged in acme/api#123 (…)` for this pull request, or `Fix released in v1.2.0 (…)` for this release, the ticket is left alone. Its tag is sent anyway, so that a ticket which missed it earlier gets it. So you can re-run a failed job without leaving duplicate notes. A release always gets its own note, because "merged" and "released" are different news.
 
 A re-run reads the same pull request title and body as the first run, because GitHub keeps the event from the moment of the merge. It adds notes only for tickets it could not add the first time.
 

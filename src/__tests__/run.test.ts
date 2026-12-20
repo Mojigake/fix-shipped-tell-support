@@ -683,23 +683,136 @@ test("a reply that only quotes the wording is not taken for the note", async () 
   const h = harness(
     standardRouter({
       comments: {
-        "101": [
-          {
-            plain_body:
-              "Closing for now. Fix merged in acme/api#123 (https://github.com/acme/api/pull/123). Let the customer know.",
-          },
-        ],
-        "55": [{ plain_body: "Fix released in v1.2.0, canary only. Full release next week." }],
+        "101": [{ plain_body: "Closing for now. Fix merged in acme/api#123 was merged this morning." }],
+        "102": [{ plain_body: "Closing for now. Fix released in v1.2.0 (canary only). Full release next week." }],
       },
     }),
   );
   await run(defaultInputs, mergedPullRequestEvent({ title: "Fix ZD-101" }), h.context);
-  await run(defaultInputs, releaseEvent({ body: "Fixes ZD-55" }), h.context);
+  await run(defaultInputs, releaseEvent({ body: "Fixes ZD-102" }), h.context);
   // Both tickets get the note: neither comment is one of this action's notes.
   assert.deepEqual(
     noteCalls(h.calls).map((call) => call.url),
-    [noteUrl("101"), noteUrl("55")],
+    [noteUrl("101"), noteUrl("102")],
   );
+});
+
+test("a note with something in front of its text is still recognised", async () => {
+  const h = harness(
+    standardRouter({
+      comments: { "101": [{ plain_body: `[internal] ${NOTE}` }] },
+    }),
+  );
+  await run(defaultInputs, mergedPullRequestEvent({ title: "Fix ZD-101" }), h.context);
+  assert.equal(noteCalls(h.calls).length, 0);
+  assert.deepEqual(
+    callsTo(h.calls, "/tickets/101").map((call) => call.method),
+    ["GET", "PUT"],
+  );
+  assert.match(h.log.info.join("\n"), /Ticket 101 already has a note for this pull request/);
+});
+
+test("a next comments page on an address the action does not know stops the ticket, instead of risking a second note", async () => {
+  const elsewhere = "https://acme.zendesk.com.example.org/api/v2/tickets/101/comments.json?page=2";
+  const h = harness(
+    standardRouter({
+      commits: ["ZD-101 and ZD-102"],
+      extra: (call) =>
+        call.url === commentsUrl("101") ? { body: { comments: [{ body: "An older reply" }], next_page: elsewhere } } : undefined,
+    }),
+  );
+  await assert.rejects(
+    run(defaultInputs, mergedPullRequestEvent(), h.context),
+    (error: unknown) => error instanceof ActionError && /1 of 2 ticket\(s\) could not be updated: 101/.test(error.message),
+  );
+  assert.equal(callsTo(h.calls, "/tickets/101", "PUT").length, 0);
+  assert.equal(callsTo(h.calls, "example.org").length, 0);
+  // The other ticket is not held up by it.
+  assert.equal(callsTo(h.calls, noteUrl("102"), "PUT").length, 1);
+  assert.deepEqual(h.log.error, [
+    "Ticket 101: Zendesk named the next comments page on an address this action does not know, so it could not check for an existing note. The note was not added.",
+  ]);
+});
+
+test("a next comments page whose address is spelled in upper case is still followed", async () => {
+  const nextPage = "https://ACME.zendesk.com/api/v2/tickets/101/comments.json?per_page=100&page=2";
+  const h = harness(
+    standardRouter({
+      extra: (call) => {
+        if (call.url === commentsUrl("101")) return { body: { comments: [], next_page: nextPage } };
+        if (call.url === `${commentsUrl("101")}&page=2`) return { body: { comments: [{ plain_body: NOTE }] } };
+        return undefined;
+      },
+    }),
+  );
+  await run(defaultInputs, mergedPullRequestEvent({ title: "Fix ZD-101" }), h.context);
+  assert.equal(noteCalls(h.calls).length, 0);
+  assert.match(h.log.info.join("\n"), /Ticket 101 already has a note for this pull request/);
+});
+
+test("a connection that stays down while a ticket is read means the note was not added, not that it may have been", async () => {
+  const h = harness(standardRouter({ commits: ["ZD-101"] }));
+  const inner = h.context.fetchImpl;
+  h.context.fetchImpl = async (url, init) => {
+    if (url === commentsUrl("101")) throw new Error("socket hang up");
+    return inner(url, init);
+  };
+  await assert.rejects(
+    run({ ...defaultInputs, slackWebhookUrl: WEBHOOK }, mergedPullRequestEvent(), h.context),
+    (error: unknown) => error instanceof ActionError && /1 of 1 ticket\(s\) could not be updated: 101/.test(error.message),
+  );
+  assert.equal(callsTo(h.calls, noteUrl("101"), "PUT").length, 0);
+  assert.deepEqual(h.log.error, [
+    "Ticket 101: The request to acme.zendesk.com did not complete (Error). The note was not added.",
+  ]);
+  assert.match(slackText(h.calls), /Could not be updated: <https:\/\/acme\.zendesk\.com\/agent\/tickets\/101\|101>/);
+  assert.ok(!h.log.error.some((line) => /may or may not/.test(line)));
+});
+
+test("a ticket that cannot be read after its note's answer was lost is reported as uncertain", async () => {
+  let reads = 0;
+  const h = harness(
+    standardRouter({
+      commits: ["ZD-101"],
+      extra: (call) => {
+        if (call.url === commentsUrl("101")) {
+          reads += 1;
+          return reads === 1 ? { body: { comments: [] } } : { status: 404, body: { error: "RecordNotFound" } };
+        }
+        if (call.url === noteUrl("101") && call.method === "PUT") return { status: 504, body: {} };
+        return undefined;
+      },
+    }),
+  );
+  await assert.rejects(
+    run({ ...defaultInputs, slackWebhookUrl: WEBHOOK }, mergedPullRequestEvent(), h.context),
+    (error: unknown) => error instanceof ActionError && /1 of 1 ticket\(s\) could not be updated: 101/.test(error.message),
+  );
+  assert.equal(callsTo(h.calls, noteUrl("101"), "PUT").length, 1);
+  assert.deepEqual(h.log.error, [
+    "Ticket 101: Zendesk answered 404 (RecordNotFound). The answer to the note was lost, and the ticket could not be read afterwards, so the note may or may not be on the ticket. Run the job again to check; it adds nothing twice.",
+  ]);
+  assert.match(slackText(h.calls), /May have the note, check: <https:\/\/acme\.zendesk\.com\/agent\/tickets\/101\|101>/);
+});
+
+test("a rate limit or a server error at the access-token request says to run again, not to check the settings", async () => {
+  const cases: [number, string][] = [
+    [429, "Zendesk answered 429 when asked for an access token. Run the job again later. No ticket was changed."],
+    [500, "Zendesk answered 500 when asked for an access token. Run the job again later. No ticket was changed."],
+  ];
+  for (const [status, expected] of cases) {
+    const h = harness(
+      standardRouter({
+        extra: (call) =>
+          call.url === "https://acme.zendesk.com/oauth/tokens" ? { status, body: {} } : undefined,
+      }),
+    );
+    await assert.rejects(
+      run({ ...oauthInputs, zendeskSubdomain: "acme" }, mergedPullRequestEvent({ title: "Fix ZD-101" }), h.context),
+      (error: unknown) => error instanceof ActionError && error.message === expected,
+    );
+    assert.equal(callsTo(h.calls, "/api/v2/").length, 0);
+  }
 });
 
 test("a pull request Dependabot opened gets no secrets either, and ends the same way as one from a fork", async () => {
