@@ -22,9 +22,41 @@ export interface ZendeskOptions {
 }
 
 export interface ZendeskComment {
+  /** The comment as Zendesk shows it to agents: HTML. */
   body: string;
+  /** The words of the comment, with the HTML removed. */
+  words: string;
   plainBody: string;
 }
+
+/** What became of a ticket in one run. */
+export type NoteOutcome = "added" | "already_noted";
+
+export interface Zendesk {
+  subdomain: string;
+  /** Signs in. With an OAuth client this asks for the access token; with an API token there is nothing to ask. */
+  signIn(): Promise<void>;
+  /** The ticket's comments, oldest first, over as many pages as Zendesk returns. */
+  comments(ticketId: string): Promise<ZendeskComment[]>;
+  /** True when a comment on the ticket holds the sentence, or starts with the key. */
+  hasNote(ticketId: string, sentence: string, key: string): Promise<boolean>;
+  /**
+   * Adds the internal note, unless the ticket already has one that starts with
+   * the key. When the answer to the write is lost, the ticket is read again
+   * before the next try, so that a note is never added twice.
+   */
+  addNoteOnce(ticketId: string, key: string, text: string): Promise<NoteOutcome>;
+  /** Adds a tag to the ticket and leaves its other tags in place. Adding a tag twice changes nothing. */
+  addTag(ticketId: string, tag: string): Promise<void>;
+}
+
+const SUBDOMAIN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
+const TICKET_ID = /^\d+$/;
+const MAX_COMMENT_PAGES = 100;
+/** Reading a ticket's comments and writing a note and a tag. */
+const OAUTH_SCOPE = "tickets:read tickets:write";
+/** Tries for a note whose answer was lost. The first try is followed by a read, so a lost answer cannot add a second note. */
+const NOTE_ATTEMPTS = 3;
 
 export class ZendeskConfigError extends Error {
   constructor(message: string) {
@@ -35,30 +67,43 @@ export class ZendeskConfigError extends Error {
 
 /** Zendesk answered with an error status. The message holds the status and Zendesk's error code only. */
 export class ZendeskError extends Error {
-  constructor(message: string) {
+  readonly status: number | null;
+
+  constructor(message: string, status: number | null = null) {
     super(message);
     this.name = "ZendeskError";
+    this.status = status;
   }
 }
 
-export interface Zendesk {
-  subdomain: string;
-  /** The ticket's comments, oldest first, over as many pages as Zendesk returns. */
-  comments(ticketId: string): Promise<ZendeskComment[]>;
-  /** True when a comment on the ticket contains the given sentence. */
-  hasNote(ticketId: string, sentence: string): Promise<boolean>;
-  addInternalNote(ticketId: string, text: string): Promise<void>;
-  addTag(ticketId: string, tag: string): Promise<void>;
+/** Zendesk did not accept the sign-in. Nothing else can be tried until the settings are fixed. */
+export class ZendeskAuthError extends ZendeskError {
+  constructor(message: string, status: number | null = null) {
+    super(message, status);
+    this.name = "ZendeskAuthError";
+  }
 }
-
-const SUBDOMAIN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
-const TICKET_ID = /^\d+$/;
-const MAX_COMMENT_PAGES = 20;
-/** Reading a ticket's comments and writing a note and a tag. */
-const OAUTH_SCOPE = "tickets:read tickets:write";
 
 function normalize(value: unknown): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+const ENTITIES: Record<string, string> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+  "&nbsp;": " ",
+};
+
+/** The words of an HTML comment, without its markup, so that a link cannot hide the sentence around it. */
+function wordsOf(html: string): string {
+  return normalize(
+    html
+      .replace(/<[^>]*>/g, " ")
+      .replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, (entity) => ENTITIES[entity] ?? entity),
+  );
 }
 
 /** Zendesk's error code, when it sent a plain one, such as "Unauthorized" or "invalid_client". */
@@ -68,9 +113,13 @@ function errorCode(body: unknown): string | null {
   return typeof code === "string" && /^[A-Za-z_]+$/.test(code) ? code : null;
 }
 
-function failure(result: HttpResult, what?: string): ZendeskError {
+function answered(result: HttpResult): string {
   const code = errorCode(result.body);
-  return new ZendeskError(`Zendesk answered ${result.status}${code ? ` (${code})` : ""}${what ? ` ${what}` : ""}.`);
+  return `Zendesk answered ${result.status}${code ? ` (${code})` : ""}`;
+}
+
+function failure(result: HttpResult): ZendeskError {
+  return new ZendeskError(`${answered(result)}.`, result.status);
 }
 
 function requireTicketId(ticketId: string): void {
@@ -88,16 +137,10 @@ export function createZendesk(options: ZendeskOptions): Zendesk {
   }
   const base = `https://${subdomain}.zendesk.com`;
   const { credentials } = options;
-  // Signed in once per run: a request for an access token is made the first time it is needed.
+  // Signed in once per run: with an OAuth client, a request for an access token is made the first time it is needed.
   let authorization: string | null = null;
 
-  async function signIn(): Promise<string> {
-    if (authorization) return authorization;
-    if (credentials.kind === "token") {
-      // Zendesk takes an API token as the password of "email/token".
-      authorization = `Basic ${Buffer.from(`${credentials.email}/token:${credentials.token}`).toString("base64")}`;
-      return authorization;
-    }
+  async function requestAccessToken(clientId: string, clientSecret: string): Promise<void> {
     const result = await sendJson(
       `${base}/oauth/tokens`,
       {
@@ -105,98 +148,164 @@ export function createZendesk(options: ZendeskOptions): Zendesk {
         headers: { Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({
           grant_type: "client_credentials",
-          client_id: credentials.clientId,
-          client_secret: credentials.clientSecret,
+          client_id: clientId,
+          client_secret: clientSecret,
           scope: OAUTH_SCOPE,
         }),
       },
-      { fetchImpl: options.fetchImpl, sleep: options.sleep },
+      // Asking twice is harmless: Zendesk then gives out a second token.
+      { fetchImpl: options.fetchImpl, sleep: options.sleep, retryTransportErrors: true },
     );
     if (result.status < 200 || result.status >= 300) {
-      throw failure(result, "when asked for an access token");    }
+      throw new ZendeskAuthError(
+        `${answered(result)} when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret.`,
+        result.status,
+      );
+    }
     const accessToken = (result.body as { access_token?: unknown } | null)?.access_token;
     if (typeof accessToken !== "string" || !accessToken) {
-      throw new ZendeskError("Zendesk did not return an access token.");
+      throw new ZendeskAuthError("Zendesk did not return an access token.");
     }
     options.onAccessToken?.(accessToken);
     authorization = `Bearer ${accessToken}`;
-    return authorization;
   }
 
-  async function call(path: string, init: RequestInit = {}): Promise<HttpResult> {
-    const result = await sendJson(
-      `${base}/api/v2${path}`,
-      {
-        ...init,
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          Authorization: await signIn(),
-          ...(init.headers as Record<string, string> | undefined),
+  async function signIn(): Promise<void> {
+    if (authorization) return;
+    if (credentials.kind === "token") {
+      // Zendesk takes an API token as the password of "email/token".
+      authorization = `Basic ${Buffer.from(`${credentials.email}/token:${credentials.token}`).toString("base64")}`;
+      return;
+    }
+    await requestAccessToken(credentials.clientId, credentials.clientSecret);
+  }
+
+  interface RetryRules {
+    retryTransportErrors?: boolean;
+    retryServerErrors?: boolean;
+  }
+
+  /** One request to the Support API. Throws for every answer that is not a success. */
+  async function call(path: string, init: RequestInit = {}, retry: RetryRules = {}): Promise<HttpResult> {
+    const send = async (): Promise<HttpResult> =>
+      sendJson(
+        `${base}/api/v2${path}`,
+        {
+          ...init,
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Authorization: authorization!,
+            ...(init.headers as Record<string, string> | undefined),
+          },
         },
-      },
-      { fetchImpl: options.fetchImpl, sleep: options.sleep },
-    );
+        { fetchImpl: options.fetchImpl, sleep: options.sleep, ...retry },
+      );
+    await signIn();
+    let result = await send();
+    // An access token can run out during a long run. A refused request was not applied, so it is safe to send again.
+    if (result.status === 401 && credentials.kind === "oauth") {
+      authorization = null;
+      await signIn();
+      result = await send();
+    }
+    if (result.status === 401) {
+      const check =
+        credentials.kind === "oauth"
+          ? "zendesk_client_id and zendesk_client_secret"
+          : "zendesk_email and zendesk_api_token";
+      throw new ZendeskAuthError(
+        `${answered(result)}. Zendesk did not accept the sign-in. Check zendesk_subdomain, ${check}.`,
+        result.status,
+      );
+    }
     if (result.status < 200 || result.status >= 300) {
       throw failure(result);
     }
     return result;
   }
 
-  return {
-    subdomain,
-
-    async comments(ticketId: string): Promise<ZendeskComment[]> {
-      requireTicketId(ticketId);
-      const comments: ZendeskComment[] = [];
-      let page = 1;
-      let url: string | null = `/tickets/${ticketId}/comments.json?per_page=100`;
-      while (url && page <= MAX_COMMENT_PAGES) {
-        const result = await call(url);
-        const list = (result.body as { comments?: unknown } | null)?.comments;
-        if (Array.isArray(list)) {
-          for (const entry of list as { body?: unknown; plain_body?: unknown }[]) {
-            comments.push({
-              body: normalize(entry?.body),
-              plainBody: normalize(entry?.plain_body),
-            });
-          }
-        }
-        // Zendesk's next_page is an absolute address on the same account; anything else is ignored.
-        const next = (result.body as { next_page?: unknown } | null)?.next_page;
-        url = typeof next === "string" && next.startsWith(`${base}/`) ? next.slice(base.length + "/api/v2".length) : null;
-        page += 1;
+  async function comments(ticketId: string): Promise<ZendeskComment[]> {
+    requireTicketId(ticketId);
+    const found: ZendeskComment[] = [];
+    let page = 1;
+    let url: string | null = `/tickets/${ticketId}/comments.json?per_page=100`;
+    while (url) {
+      if (page > MAX_COMMENT_PAGES) {
+        // The newest comments, where this action's note would be, are the ones not read.
+        throw new ZendeskError(
+          `It has more comments than the action reads (${MAX_COMMENT_PAGES * 100}), so the action could not check for an existing note.`,
+        );
       }
-      return comments;
-    },
+      const result = await call(url);
+      const list = (result.body as { comments?: unknown } | null)?.comments;
+      if (Array.isArray(list)) {
+        for (const entry of list as { body?: unknown; plain_body?: unknown }[]) {
+          const body = typeof entry?.body === "string" ? entry.body : "";
+          found.push({ body: normalize(body), words: wordsOf(body), plainBody: normalize(entry?.plain_body) });
+        }
+      }
+      // Zendesk's next_page is an absolute address on the same account; anything else is ignored.
+      const next = (result.body as { next_page?: unknown } | null)?.next_page;
+      url =
+        typeof next === "string" && next.startsWith(`${base}/`)
+          ? next.slice(base.length + "/api/v2".length)
+          : null;
+      page += 1;
+    }
+    return found;
+  }
 
-    async hasNote(ticketId: string, sentence: string): Promise<boolean> {
-      const wanted = normalize(sentence);
-      const comments = await this.comments(ticketId);
-      return comments.some(
-        (comment) =>
-          (comment.plainBody && comment.plainBody.includes(wanted)) ||
-          (comment.body && comment.body.includes(wanted)),
-      );
-    },
+  async function hasNote(ticketId: string, sentence: string, key: string): Promise<boolean> {
+    const wanted = normalize(sentence);
+    // The sentence as it was written is looked for first. Its start without the link comes second,
+    // for the case that Zendesk shows the link in another way. A tag or a pull request number cannot
+    // be extended by a space and a bracket, so that start names one change only.
+    const opening = `${normalize(key)} (`;
+    const all = await comments(ticketId);
+    return all.some((comment) =>
+      [comment.plainBody, comment.words].some((text) => text.includes(wanted) || text.includes(opening)),
+    );
+  }
 
-    async addInternalNote(ticketId: string, text: string): Promise<void> {
-      requireTicketId(ticketId);
-      await call(`/tickets/${ticketId}.json`, {
-        method: "PUT",
-        body: JSON.stringify({ ticket: { comment: { body: text, public: false } } }),
-      });
-    },
+  async function addNoteOnce(ticketId: string, key: string, text: string): Promise<NoteOutcome> {
+    requireTicketId(ticketId);
+    for (let attempt = 1; ; attempt += 1) {
+      if (await hasNote(ticketId, text, key)) return "already_noted";
+      try {
+        // A note is never sent twice on the word of a failed request alone: the answer may be lost after
+        // Zendesk added it. A rate limit is retried inside the request, because a refused request was not applied.
+        await call(
+          `/tickets/${ticketId}.json`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ ticket: { comment: { body: text, public: false } } }),
+          },
+          { retryTransportErrors: false, retryServerErrors: false },
+        );
+        return "added";
+      } catch (error) {
+        const answerLost =
+          error instanceof TransportError ||
+          (error instanceof ZendeskError && !(error instanceof ZendeskAuthError) && (error.status ?? 0) >= 500);
+        if (!answerLost || attempt >= NOTE_ATTEMPTS) throw error;
+        // The ticket is read again before the next try.
+        await options.sleep(Math.min(1000 * attempt, 5000));
+      }
+    }
+  }
 
-    async addTag(ticketId: string, tag: string): Promise<void> {
-      requireTicketId(ticketId);
-      // This endpoint adds to the ticket's tags and leaves the existing ones in place.
-      await call(`/tickets/${ticketId}/tags.json`, {
-        method: "PUT",
-        body: JSON.stringify({ tags: [tag] }),
-      });
-    },
-  };
+  async function addTag(ticketId: string, tag: string): Promise<void> {
+    requireTicketId(ticketId);
+    // This endpoint adds to the ticket's tags and leaves the existing ones in place. Adding a tag that is
+    // already there changes nothing, so this request is safe to repeat.
+    await call(`/tickets/${ticketId}/tags.json`, {
+      method: "PUT",
+      body: JSON.stringify({ tags: [tag] }),
+    });
+  }
+
+  return { subdomain, signIn, comments, hasNote, addNoteOnce, addTag };
 }
 
 export { TransportError };

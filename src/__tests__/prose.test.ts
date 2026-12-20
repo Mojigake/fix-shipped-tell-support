@@ -21,6 +21,7 @@ function filesUnder(relative: string): string[] {
 test("everything people read is free of the three words the author does not use", () => {
   const prose = [
     "README.md",
+    "CHANGELOG.md",
     "action.yml",
     "LICENSE",
     "package.json",

@@ -5,18 +5,19 @@ export type ShippedChange =
   | { kind: "release"; tag: string; link: string };
 
 /**
- * The first sentence of the note. It is unique per pull request or release,
- * so the action treats a ticket that already has it as up to date.
+ * The start of the note, without the link. It names one pull request or one
+ * release and nothing else, so the action treats a ticket that already has a
+ * comment starting with it as up to date.
  */
 export function noteKey(change: ShippedChange): string {
   return change.kind === "pull_request"
-    ? `Fix merged in ${change.repository}#${change.number} (${change.link})`
-    : `Fix released in ${change.tag} (${change.link})`;
+    ? `Fix merged in ${change.repository}#${change.number}`
+    : `Fix released in ${change.tag}`;
 }
 
 /** The full text of the internal note. */
 export function noteText(change: ShippedChange): string {
-  return `${noteKey(change)}. Let the customer know.`;
+  return `${noteKey(change)} (${change.link}). Let the customer know.`;
 }
 
 /** Short human description, used in logs and in the Slack message. */

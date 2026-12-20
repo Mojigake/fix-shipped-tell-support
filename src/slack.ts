@@ -41,23 +41,33 @@ function ticketLink(ticketId: string, subdomain: string): string {
 export interface SlackMessageParts {
   change: ShippedChange;
   repository: string;
-  ticketIds: string[];
+  /** Tickets that got the note in this run. */
+  added: string[];
+  /** Tickets that already had the note before this run. */
+  alreadyNoted?: string[];
+  /** Tickets this run could not update. */
+  failed?: string[];
   /** Empty in a dry run without a subdomain; the tickets are then listed without links. */
   subdomain: string;
 }
 
-/** The message for one run: what shipped, and the tickets that got the note. */
+/** The message for one run: what shipped, and what became of each ticket. It names a ticket under one heading only. */
 export function buildSlackMessage(parts: SlackMessageParts): string {
-  const { change, repository, ticketIds, subdomain } = parts;
+  const { change, repository, added, alreadyNoted, failed, subdomain } = parts;
   const what =
     change.kind === "pull_request"
       ? `Pull request <${change.link}|#${change.number}> merged`
       : `Release <${change.link}|${change.tag}> published`;
-  const tickets = ticketIds.map((ticketId) => ticketLink(ticketId, subdomain)).join(", ");
+  const line = (heading: string, ticketIds: string[] | undefined): string[] =>
+    ticketIds?.length
+      ? [`${heading} ${ticketIds.map((ticketId) => ticketLink(ticketId, subdomain)).join(", ")}`]
+      : [];
   return [
     `Fix shipped in ${repository}`,
     `${what}.`,
-    `Internal note added to: ${tickets}`,
+    ...line("Internal note added to:", added),
+    ...line("Already had the note:", alreadyNoted),
+    ...line("Could not be updated:", failed),
   ].join("\n");
 }
 

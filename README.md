@@ -58,7 +58,7 @@ To watch it first, set `dry_run: true`. The run then prints the notes it would a
 
 ## Signing in to Zendesk
 
-Zendesk is removing API tokens: new accounts cannot create them, and all of them stop working on April 30, 2027. The action therefore signs in with an **OAuth client**, as described above. It asks Zendesk for a short-lived access token once per run, with the scopes `tickets:read` and `tickets:write`, and for nothing else. Notes and tags are attributed to the Zendesk admin who created the client, so a dedicated service account is a good owner. See Zendesk's [guide to moving from API tokens to OAuth](https://developer.zendesk.com/documentation/authentication/oauth-migration).
+Zendesk is removing API tokens: new accounts cannot create them, and all of them stop working on April 30, 2027. The action therefore signs in with an **OAuth client**, as described above. It asks Zendesk for a short-lived access token at the start of the run, with the scopes `tickets:read` and `tickets:write`, and for nothing else. Notes and tags are attributed to the Zendesk admin who created the client, so a dedicated service account is a good owner. See Zendesk's [guide to moving from API tokens to OAuth](https://developer.zendesk.com/documentation/authentication/oauth-migration).
 
 **Accounts that already have an API token** can keep using it until Zendesk turns tokens off. Leave out the two client inputs and add these instead:
 
@@ -87,7 +87,7 @@ A plain `#12345` is left alone, so it does not collide with GitHub issue numbers
           ticket_pattern: 'support\.example\.com/tickets/(\d+)'
 ```
 
-The pattern replaces the default, it does not add to it. One run updates at most 50 tickets; a pattern that matches more stops the run before anything is written.
+The pattern replaces the default, it does not add to it. Keep it simple: it runs over the whole text of the pull request or the release, and a pattern that backtracks heavily can take a long time. One run updates at most 50 tickets; a pattern that matches more stops the run before anything is written.
 
 ## Inputs
 
@@ -114,25 +114,37 @@ A real run needs the subdomain and one complete way of signing in. If either is 
 
 ## Re-running is safe
 
-Before writing to a ticket, the action reads the ticket's comments. If one already contains `Fix merged in acme/api#123 (…)` for this pull request, or `Fix released in v1.2.0 (…)` for this release, the ticket is skipped. So you can re-run a failed job, or edit a pull request to add a ticket reference, without leaving duplicate notes. A release always gets its own note, because "merged" and "released" are different news.
+Before writing to a ticket, the action reads the ticket's comments. If one already starts with `Fix merged in acme/api#123` for this pull request, or `Fix released in v1.2.0` for this release, the ticket is left alone. So you can re-run a failed job without leaving duplicate notes. A release always gets its own note, because "merged" and "released" are different news.
+
+A re-run reads the same pull request title and body as the first run, because GitHub keeps the event from the moment of the merge. It adds notes only for tickets it could not add the first time.
 
 ## Slack
 
-With `slack_webhook_url` set, each run posts one message to that channel, for the tickets that were updated:
+With `slack_webhook_url` set, each run that finds tickets posts one message to that channel, saying what became of each:
 
 ```
 Fix shipped in acme/api
 Pull request #123 merged.
-Internal note added to: 101, 102, 103
+Internal note added to: 101, 103
+Already had the note: 102
+Could not be updated: 104
 ```
 
-Each ticket number links to the ticket, and the pull request or release links to GitHub. A run that finds no tickets posts nothing. The address must be an `https` incoming webhook on `hooks.slack.com`.
+The last two lines appear only when they apply. Each ticket number links to the ticket, and the pull request or release links to GitHub. A run that finds no tickets posts nothing. The address must be an `https` incoming webhook on `hooks.slack.com`.
+
+## If nothing happens
+
+- **The pull request came from a fork.** GitHub gives such a run no secrets, so the action ends with a warning and adds nothing. A dry run works there.
+- **A workflow published the release.** An event caused by the default `GITHUB_TOKEN` does not start another workflow. Publish the release yourself, or with a token that is not the default one, or add the action as a step of the workflow that creates the release.
+- **`dry_run` is on.** The run's log shows the notes it would have added.
 
 ## What it will not do
 
 - **Write a public reply.** Every note is sent as internal. There is no input that can change that.
 - **Log credentials or ticket contents.** The client secret, the token and the webhook address are masked in the log. The log names ticket numbers and the text of the note it added, and nothing else from the ticket. The pull request's text and commit messages are read and not logged.
-- **Run on someone else's pull request.** GitHub does not pass secrets to `pull_request` runs from forks. Use the action in the repository that ships the fixes.
+- **Change a ticket's status.** The action sends Zendesk nothing but the internal comment and the tag. A status change you see after a note is Zendesk's own rule for new comments, not something the action asked for.
+- **Tag a closed ticket.** Zendesk's tag endpoints do not change the tags of a closed ticket. The note is still attempted, and the run reports what Zendesk did.
+- **Run for a pull request from a fork.** GitHub passes no secrets to those runs, so the action adds nothing and says why in its log. Keep the workflow on `pull_request`, not on `pull_request_target`: with that event GitHub does pass secrets to runs from forks, and a stranger's pull request title could then put a note on your tickets.
 
 ## Development
 

@@ -5,9 +5,15 @@ import { FetchLike, Sleep, TransportError } from "./http";
 import { ShippedChange, describeChange, noteKey, noteText } from "./notes";
 import { buildSlackMessage, postSlackMessage, validateSlackWebhook } from "./slack";
 import { compileTicketPattern, findTicketIds } from "./tickets";
-import { Zendesk, ZendeskCredentials, ZendeskError, ZendeskConfigError, createZendesk } from "./zendesk";
-
-type ZendeskInterface = Zendesk;
+import {
+  NoteOutcome,
+  Zendesk,
+  ZendeskAuthError,
+  ZendeskConfigError,
+  ZendeskCredentials,
+  ZendeskError,
+  createZendesk,
+} from "./zendesk";
 
 export const MAX_TICKETS_PER_RUN = 50;
 
@@ -64,7 +70,11 @@ interface EventData {
   change: ShippedChange;
   sources: Source[];
   pullNumber?: number;
+  /** True when the pull request's commits live in another repository. GitHub passes no secrets to such runs. */
+  fromFork: boolean;
 }
+
+type EventOutcome = { data: EventData } | { nothingToDo: string };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
@@ -74,8 +84,17 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-/** Reads the event. Returns null when a pull request was closed without being merged. */
-function readEvent(event: RunEvent, repository: string): EventData | null {
+function comesFromAnotherRepository(pullRequest: Record<string, unknown>, repository: string): boolean {
+  const head = asRecord(pullRequest.head);
+  const repo = head && asRecord(head.repo);
+  if (!repo) return false;
+  // The name tells a fork apart even when the repository that runs the action is a fork itself.
+  const name = text(repo.full_name);
+  return name ? name.toLowerCase() !== repository.toLowerCase() : repo.fork === true;
+}
+
+/** Reads the event. The outcome says why there is nothing to do when the event is not a merged pull request or a published release. */
+function readEvent(event: RunEvent, repository: string): EventOutcome {
   const payload = asRecord(event.payload);
 
   if (event.name === "pull_request") {
@@ -83,20 +102,33 @@ function readEvent(event: RunEvent, repository: string): EventData | null {
     if (!pullRequest || typeof pullRequest.number !== "number") {
       throw new ActionError("The pull_request event payload does not describe a pull request.");
     }
-    if (pullRequest.merged !== true) return null;
+    const action = text(payload?.action);
+    if (action && action !== "closed") {
+      return { nothingToDo: `Nothing to do: this pull request event is "${action}", not "closed".` };
+    }
+    if (pullRequest.merged !== true) {
+      return { nothingToDo: "The pull request was closed without being merged. Nothing to do." };
+    }
     const number = pullRequest.number;
     const link = text(pullRequest.html_url) || `https://github.com/${repository}/pull/${number}`;
     return {
-      change: { kind: "pull_request", repository, number, link },
-      sources: [
-        { label: "title", text: text(pullRequest.title) },
-        { label: "body", text: text(pullRequest.body) },
-      ],
-      pullNumber: number,
+      data: {
+        change: { kind: "pull_request", repository, number, link },
+        sources: [
+          { label: "title", text: text(pullRequest.title) },
+          { label: "body", text: text(pullRequest.body) },
+        ],
+        pullNumber: number,
+        fromFork: comesFromAnotherRepository(pullRequest, repository),
+      },
     };
   }
 
   if (event.name === "release") {
+    const action = text(payload?.action);
+    if (action !== "published") {
+      return { nothingToDo: `Nothing to do: this release event is "${action}", not "published".` };
+    }
     const release = payload && asRecord(payload.release);
     if (!release || !text(release.tag_name)) {
       throw new ActionError("The release event payload does not name a release tag.");
@@ -106,11 +138,14 @@ function readEvent(event: RunEvent, repository: string): EventData | null {
       text(release.html_url) ||
       `https://github.com/${repository}/releases/tag/${encodeURIComponent(tag)}`;
     return {
-      change: { kind: "release", tag, link },
-      sources: [
-        { label: "name", text: text(release.name) },
-        { label: "notes", text: text(release.body) },
-      ],
+      data: {
+        change: { kind: "release", tag, link },
+        sources: [
+          { label: "name", text: text(release.name) },
+          { label: "notes", text: text(release.body) },
+        ],
+        fromFork: false,
+      },
     };
   }
 
@@ -123,9 +158,29 @@ function describe(message: unknown): string {
   return message instanceof Error ? message.message : "The request did not complete.";
 }
 
+/** A refused sign-in would be refused for every ticket after it, so the run stops at the first one. */
+function stopIfSignInFailed(error: unknown): void {
+  if (error instanceof ZendeskAuthError) {
+    throw new ActionError(`${describe(error)} No further ticket was tried.`);
+  }
+}
+
+/** One complete way of signing in, or null. The OAuth client is used when both are given, because it is the one that lasts. */
+function completeSignIn(inputs: RunInputs): ZendeskCredentials | null {
+  const oauth =
+    inputs.zendeskClientId.trim() && inputs.zendeskClientSecret.trim()
+      ? { kind: "oauth" as const, clientId: inputs.zendeskClientId.trim(), clientSecret: inputs.zendeskClientSecret.trim() }
+      : null;
+  const token =
+    inputs.zendeskEmail.trim() && inputs.zendeskApiToken.trim()
+      ? { kind: "token" as const, email: inputs.zendeskEmail.trim(), token: inputs.zendeskApiToken.trim() }
+      : null;
+  return oauth ?? token;
+}
+
 interface Services {
   /** Null in a dry run. */
-  zendesk: ZendeskInterface | null;
+  zendesk: Zendesk | null;
   slackWebhook: string;
 }
 
@@ -138,16 +193,7 @@ function prepareServices(inputs: RunInputs, context: RunContext): Services {
   if (!inputs.zendeskSubdomain.trim()) {
     throw new ActionError("zendesk_subdomain is required unless dry_run is true.");
   }
-  const oauthClient =
-    inputs.zendeskClientId.trim() && inputs.zendeskClientSecret.trim()
-      ? { kind: "oauth" as const, clientId: inputs.zendeskClientId.trim(), clientSecret: inputs.zendeskClientSecret.trim() }
-      : null;
-  const apiToken =
-    inputs.zendeskEmail.trim() && inputs.zendeskApiToken.trim()
-      ? { kind: "token" as const, email: inputs.zendeskEmail.trim(), token: inputs.zendeskApiToken.trim() }
-      : null;
-  // The OAuth client wins when both ways of signing in are given, because it is the one that lasts.
-  const credentials: ZendeskCredentials | null = oauthClient ?? apiToken;
+  const credentials = completeSignIn(inputs);
   if (!credentials) {
     throw new ActionError(
       "Sign in to Zendesk with zendesk_client_id and zendesk_client_secret, or with zendesk_email and zendesk_api_token, unless dry_run is true.",
@@ -167,17 +213,26 @@ function prepareServices(inputs: RunInputs, context: RunContext): Services {
 
 export async function run(inputs: RunInputs, event: RunEvent, context: RunContext): Promise<void> {
   const { log } = context;
-  const data = readEvent(event, context.repository);
-  if (!data) {
-    log.info("The pull request was closed without being merged. Nothing to do.");
+  const outcome = readEvent(event, context.repository);
+  if ("nothingToDo" in outcome) {
+    log.info(outcome.nothingToDo);
     context.setOutput("tickets", "");
     return;
   }
+  const { data } = outcome;
   const { change } = data;
   log.info(`Reading ${describeChange(change)} in ${context.repository} for ticket references.`);
 
   const pattern = compileTicketPattern(inputs.ticketPattern);
-  // Everything that can be wrong with the settings is found before the first request goes out.
+  // GitHub gives a run for a pull request from a fork no secrets. There is then no way to sign in, which is not a mistake in the settings.
+  if (data.fromFork && !inputs.dryRun && !completeSignIn(inputs)) {
+    log.warn(
+      "This pull request comes from a fork. GitHub passes no secrets to such a run, so there is no way to sign in to Zendesk. Nothing was added.",
+    );
+    context.setOutput("tickets", "");
+    return;
+  }
+  // Everything else that can be wrong with the settings is found before the first request goes out.
   const { zendesk, slackWebhook } = prepareServices(inputs, context);
 
   if (data.pullNumber !== undefined) {
@@ -218,7 +273,18 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
   const note = noteText(change);
   const key = noteKey(change);
   const tag = inputs.tag.trim();
-  const failures: string[] = [];
+  const added: string[] = [];
+  const alreadyNoted: string[] = [];
+  const failed: string[] = [];
+  const thing = change.kind === "pull_request" ? "pull request" : "release";
+
+  if (zendesk) {
+    try {
+      await zendesk.signIn();
+    } catch (error) {
+      throw new ActionError(`${describe(error)} No ticket was changed.`);
+    }
+  }
 
   for (const ticketId of ticketIds) {
     if (!zendesk) {
@@ -226,32 +292,43 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
       log.info(`[dry run] Ticket ${ticketId} would get the internal note "${note}"${withTag}.`);
       continue;
     }
+    let result: NoteOutcome;
     try {
-      if (await zendesk.hasNote(ticketId, key)) {
-        log.info(`Ticket ${ticketId} already has a note for this ${change.kind === "pull_request" ? "pull request" : "release"}. Skipped.`);
-        continue;
-      }
-      await zendesk.addInternalNote(ticketId, note);
-      log.info(`Ticket ${ticketId}: internal note added.`);
+      result = await zendesk.addNoteOnce(ticketId, key, note);
     } catch (error) {
-      failures.push(ticketId);
+      stopIfSignInFailed(error);
+      failed.push(ticketId);
       log.error(`Ticket ${ticketId}: ${describe(error)} The note was not added.`);
       continue;
     }
-    if (tag) {
-      try {
-        await zendesk.addTag(ticketId, tag);
-        log.info(`Ticket ${ticketId}: tag "${tag}" added.`);
-      } catch (error) {
-        log.warn(`Ticket ${ticketId}: ${describe(error)} The note was added, the tag "${tag}" was not.`);
-      }
+    if (result === "already_noted") {
+      alreadyNoted.push(ticketId);
+      log.info(`Ticket ${ticketId} already has a note for this ${thing}. The note was not added again.`);
+    } else {
+      added.push(ticketId);
+      log.info(`Ticket ${ticketId}: internal note added.`);
+    }
+    if (!tag) continue;
+    // Adding a tag twice changes nothing, so a ticket whose note was already there gets its tag tried too.
+    try {
+      await zendesk.addTag(ticketId, tag);
+      log.info(`Ticket ${ticketId}: tag "${tag}" is on the ticket.`);
+    } catch (error) {
+      stopIfSignInFailed(error);
+      log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
     }
   }
 
-  const updated = ticketIds.filter((ticketId) => !failures.includes(ticketId));
-  if (slackWebhook && updated.length > 0) {
+  if (slackWebhook) {
     const subdomain = zendesk ? zendesk.subdomain : inputs.zendeskSubdomain.trim().toLowerCase();
-    const message = buildSlackMessage({ change, repository: context.repository, ticketIds: updated, subdomain });
+    const message = buildSlackMessage({
+      change,
+      repository: context.repository,
+      added: inputs.dryRun ? ticketIds : added,
+      alreadyNoted: inputs.dryRun ? [] : alreadyNoted,
+      failed,
+      subdomain,
+    });
     if (inputs.dryRun) {
       log.info("[dry run] Slack would get this message:");
       for (const line of message.split("\n")) log.info(`[dry run]   ${line}`);
@@ -265,11 +342,11 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
     }
   }
 
-  if (failures.length > 0) {
+  if (failed.length > 0) {
     throw new ActionError(
-      `${failures.length} of ${ticketIds.length} ticket(s) could not be updated: ${failures.join(", ")}. See the errors above.`,
+      `${failed.length} of ${ticketIds.length} ticket(s) could not be updated: ${failed.join(", ")}. See the errors above.`,
     );
   }
 }
 
-export { TransportError, ZendeskConfigError, ZendeskError };
+export { TransportError, ZendeskAuthError, ZendeskConfigError, ZendeskError };

@@ -136,19 +136,33 @@ export function harness(router: Router = () => undefined): Harness {
 }
 
 export function mergedPullRequestEvent(
-  pullRequest: Partial<{ title: string; body: string; merged: boolean; number: number; html_url: string }> = {},
+  pullRequest: Partial<{
+    title: string;
+    body: string;
+    merged: boolean;
+    number: number;
+    html_url: string;
+    /** True for a pull request whose commits live in another repository. */
+    fromFork: boolean;
+  }> = {},
+  event: { action?: string } = {},
 ): RunEvent {
+  const rest: Record<string, unknown> = { ...pullRequest };
+  delete rest.fromFork;
+  const full_name = pullRequest.fromFork ? "someone/api" : "acme/api";
   return {
     name: "pull_request",
     payload: {
-      action: "closed",
+      action: event.action ?? "closed",
       pull_request: {
         number: 123,
         title: "Fix the login loop",
         body: "",
         merged: true,
         html_url: "https://github.com/acme/api/pull/123",
-        ...pullRequest,
+        // The part of the payload that tells a fork apart.
+        head: { repo: { full_name, fork: pullRequest.fromFork === true } },
+        ...rest,
       },
     },
   };
@@ -156,11 +170,12 @@ export function mergedPullRequestEvent(
 
 export function releaseEvent(
   release: Partial<{ tag_name: string; name: string; body: string; html_url: string }> = {},
+  event: { action?: string } = {},
 ): RunEvent {
   return {
     name: "release",
     payload: {
-      action: "published",
+      action: event.action ?? "published",
       release: {
         tag_name: "v1.2.0",
         name: "",
@@ -178,6 +193,18 @@ export const ZENDESK = "https://acme.zendesk.com/api/v2";
 export function commentsUrl(ticketId: string): string {
   return `${ZENDESK}/tickets/${ticketId}/comments.json?per_page=100`;
 }
+
+export function noteUrl(ticketId: string): string {
+  return `${ZENDESK}/tickets/${ticketId}.json`;
+}
+
+export function tagUrl(ticketId: string): string {
+  return `${ZENDESK}/tickets/${ticketId}/tags.json`;
+}
+
+/** The note the action writes for pull request 123 of acme/api, as Zendesk keeps it when it stores HTML. */
+export const NOTE_AS_HTML =
+  '<p>Fix merged in acme/api#123 (<a href="https://github.com/acme/api/pull/123" rel="nofollow">https://github.com/acme/api/pull/123</a>). Let the customer know.</p>';
 
 /** Serves the pull request's commit messages, as many as the list has. */
 export function commitsReply(messages: string[]): Reply {

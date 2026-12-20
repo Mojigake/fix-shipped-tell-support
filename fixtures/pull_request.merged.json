@@ -5,7 +5,14 @@
     "title": "Fix the login loop ZD-101",
     "body": "Reported twice: zendesk #102. Full link for the second one: https://octo.zendesk.com/agent/tickets/103",
     "merged": true,
-    "html_url": "https://github.com/octo/widgets/pull/123"
+    "html_url": "https://github.com/octo/widgets/pull/123",
+    "head": {
+      "ref": "fix/login-loop",
+      "repo": {
+        "full_name": "octo/widgets",
+        "fork": false
+      }
+    }
   },
   "repository": {
     "full_name": "octo/widgets"
