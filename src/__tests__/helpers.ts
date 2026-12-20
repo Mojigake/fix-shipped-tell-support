@@ -144,12 +144,21 @@ export function mergedPullRequestEvent(
     html_url: string;
     /** True for a pull request whose commits live in another repository. */
     fromFork: boolean;
+    /** True for a pull request whose head names no repository, which is what a deleted fork looks like. */
+    headRepositoryMissing: boolean;
+    /** True for a payload without a head at all, which is not what GitHub sends. */
+    withoutHead: boolean;
   }> = {},
-  event: { action?: string } = {},
+  event: { action?: string; author?: string } = {},
 ): RunEvent {
   const rest: Record<string, unknown> = { ...pullRequest };
-  delete rest.fromFork;
+  for (const option of ["fromFork", "headRepositoryMissing", "withoutHead"]) delete rest[option];
   const full_name = pullRequest.fromFork ? "someone/api" : "acme/api";
+  // The part of the payload that tells a fork apart.
+  const head = pullRequest.withoutHead
+    ? {}
+    : { ref: "fix/login" };
+  const withRepository = { ...head, repo: { full_name, fork: pullRequest.fromFork === true } };
   return {
     name: "pull_request",
     payload: {
@@ -160,8 +169,8 @@ export function mergedPullRequestEvent(
         body: "",
         merged: true,
         html_url: "https://github.com/acme/api/pull/123",
-        // The part of the payload that tells a fork apart.
-        head: { repo: { full_name, fork: pullRequest.fromFork === true } },
+        ...(pullRequest.withoutHead ? {} : { head: pullRequest.headRepositoryMissing ? head : withRepository }),
+        ...(event.author ? { user: { login: event.author } } : {}),
         ...rest,
       },
     },

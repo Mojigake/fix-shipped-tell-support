@@ -12,6 +12,7 @@ import {
   ZendeskConfigError,
   ZendeskCredentials,
   ZendeskError,
+  answerWasLost,
   createZendesk,
 } from "./zendesk";
 
@@ -70,9 +71,11 @@ interface EventData {
   change: ShippedChange;
   sources: Source[];
   pullNumber?: number;
-  /** True when the pull request's commits live in another repository. GitHub passes no secrets to such runs. */
-  fromFork: boolean;
+  /** Why GitHub gave this run no secrets, when it gave it none. Null when it may have. */
+  noSecretsBecause: NoSecretsReason | null;
 }
+
+type NoSecretsReason = "a fork" | "Dependabot";
 
 type EventOutcome = { data: EventData } | { nothingToDo: string };
 
@@ -84,13 +87,22 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function comesFromAnotherRepository(pullRequest: Record<string, unknown>, repository: string): boolean {
+/**
+ * Why GitHub gave a run for this pull request no secrets, or null when it may
+ * have. GitHub passes no secrets to the run of a pull request from a fork, nor
+ * to a run that Dependabot caused.
+ */
+function whyNoSecrets(pullRequest: Record<string, unknown>, repository: string): NoSecretsReason | null {
+  if (text(asRecord(pullRequest.user)?.login).toLowerCase() === "dependabot[bot]") return "Dependabot";
   const head = asRecord(pullRequest.head);
-  const repo = head && asRecord(head.repo);
-  if (!repo) return false;
+  // Without a head this is not the event GitHub sends. The settings then get the blame, loudly.
+  if (!head) return null;
+  const repo = asRecord(head.repo);
+  // The repository the changes came from is gone, which is what a deleted fork looks like.
+  if (!repo) return "a fork";
   // The name tells a fork apart even when the repository that runs the action is a fork itself.
   const name = text(repo.full_name);
-  return name ? name.toLowerCase() !== repository.toLowerCase() : repo.fork === true;
+  return name ? (name.toLowerCase() !== repository.toLowerCase() ? "a fork" : null) : repo.fork === true ? "a fork" : null;
 }
 
 /** Reads the event. The outcome says why there is nothing to do when the event is not a merged pull request or a published release. */
@@ -119,7 +131,7 @@ function readEvent(event: RunEvent, repository: string): EventOutcome {
           { label: "body", text: text(pullRequest.body) },
         ],
         pullNumber: number,
-        fromFork: comesFromAnotherRepository(pullRequest, repository),
+        noSecretsBecause: whyNoSecrets(pullRequest, repository),
       },
     };
   }
@@ -144,7 +156,7 @@ function readEvent(event: RunEvent, repository: string): EventOutcome {
           { label: "name", text: text(release.name) },
           { label: "notes", text: text(release.body) },
         ],
-        fromFork: false,
+        noSecretsBecause: null,
       },
     };
   }
@@ -158,11 +170,19 @@ function describe(message: unknown): string {
   return message instanceof Error ? message.message : "The request did not complete.";
 }
 
-/** A refused sign-in would be refused for every ticket after it, so the run stops at the first one. */
-function stopIfSignInFailed(error: unknown): void {
+/**
+ * Why the run must stop at this ticket, or null when the other tickets can
+ * still be tried. A sign-in that is refused will be refused for every ticket
+ * after it. So will a rate limit that outlasted the waiting.
+ */
+function reasonToStop(error: unknown): string | null {
   if (error instanceof ZendeskAuthError) {
-    throw new ActionError(`${describe(error)} No further ticket was tried.`);
+    return `${describe(error)} No further ticket was tried.`;
   }
+  if (error instanceof ZendeskError && error.status === 429) {
+    return "Zendesk answered 429 again after the action waited as it was asked. No further ticket was tried. Run the job again later.";
+  }
+  return null;
 }
 
 /** One complete way of signing in, or null. The OAuth client is used when both are given, because it is the one that lasts. */
@@ -224,10 +244,10 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
   log.info(`Reading ${describeChange(change)} in ${context.repository} for ticket references.`);
 
   const pattern = compileTicketPattern(inputs.ticketPattern);
-  // GitHub gives a run for a pull request from a fork no secrets. There is then no way to sign in, which is not a mistake in the settings.
-  if (data.fromFork && !inputs.dryRun && !completeSignIn(inputs)) {
+  // A run without secrets has no way to sign in. That is how GitHub works, not a mistake in the settings.
+  if (data.noSecretsBecause && !inputs.dryRun && !completeSignIn(inputs)) {
     log.warn(
-      "This pull request comes from a fork. GitHub passes no secrets to such a run, so there is no way to sign in to Zendesk. Nothing was added.",
+      `This pull request comes from ${data.noSecretsBecause}, so GitHub passed no secrets to this run. There is no way to sign in to Zendesk. Nothing was added.`,
     );
     context.setOutput("tickets", "");
     return;
@@ -273,12 +293,18 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
   const note = noteText(change);
   const key = noteKey(change);
   const tag = inputs.tag.trim();
+  const thing = change.kind === "pull_request" ? "pull request" : "release";
   const added: string[] = [];
   const alreadyNoted: string[] = [];
+  /** Tickets Zendesk refused to update. */
   const failed: string[] = [];
-  const thing = change.kind === "pull_request" ? "pull request" : "release";
+  /** Tickets whose answer from Zendesk was lost. The note may or may not be on them. */
+  const uncertain: string[] = [];
+  /** Set when the run must stop, with the reason. The tickets after it are then not tried. */
+  let stopped: string | null = null;
 
   if (zendesk) {
+    // A refused sign-in is the same for every ticket, so it is found once, before any ticket is read.
     try {
       await zendesk.signIn();
     } catch (error) {
@@ -287,18 +313,32 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
   }
 
   for (const ticketId of ticketIds) {
+    if (stopped) {
+      log.error(`Ticket ${ticketId}: not tried, because the run stopped at an earlier ticket.`);
+      continue;
+    }
     if (!zendesk) {
       const withTag = tag ? ` and the tag "${tag}"` : "";
       log.info(`[dry run] Ticket ${ticketId} would get the internal note "${note}"${withTag}.`);
+      added.push(ticketId);
       continue;
     }
     let result: NoteOutcome;
     try {
       result = await zendesk.addNoteOnce(ticketId, key, note);
     } catch (error) {
-      stopIfSignInFailed(error);
-      failed.push(ticketId);
-      log.error(`Ticket ${ticketId}: ${describe(error)} The note was not added.`);
+      stopped = reasonToStop(error);
+      if (stopped) {
+        log.error(`Ticket ${ticketId}: ${describe(error)} It was not updated.`);
+      } else if (answerWasLost(error)) {
+        uncertain.push(ticketId);
+        log.error(
+          `Ticket ${ticketId}: ${describe(error)} The answer was lost, so the note may or may not be on the ticket. Run the job again to check; it adds nothing twice.`,
+        );
+      } else {
+        failed.push(ticketId);
+        log.error(`Ticket ${ticketId}: ${describe(error)} The note was not added.`);
+      }
       continue;
     }
     if (result === "already_noted") {
@@ -314,11 +354,21 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
       await zendesk.addTag(ticketId, tag);
       log.info(`Ticket ${ticketId}: tag "${tag}" is on the ticket.`);
     } catch (error) {
-      stopIfSignInFailed(error);
-      log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
+      stopped = reasonToStop(error);
+      if (stopped) {
+        log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
+      } else if (answerWasLost(error)) {
+        log.warn(
+          `Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not confirmed. Running the job again adds it if it is missing.`,
+        );
+      } else {
+        log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
+      }
     }
   }
 
+  // What is left to tell: Slack hears of every ticket that was not settled in this run, also when the run stops here.
+  const notUpdated = ticketIds.filter((ticketId) => !added.includes(ticketId) && !alreadyNoted.includes(ticketId));
   if (slackWebhook) {
     const subdomain = zendesk ? zendesk.subdomain : inputs.zendeskSubdomain.trim().toLowerCase();
     const message = buildSlackMessage({
@@ -326,7 +376,8 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
       repository: context.repository,
       added: inputs.dryRun ? ticketIds : added,
       alreadyNoted: inputs.dryRun ? [] : alreadyNoted,
-      failed,
+      failed: inputs.dryRun ? [] : notUpdated.filter((ticketId) => !uncertain.includes(ticketId)),
+      uncertain,
       subdomain,
     });
     if (inputs.dryRun) {
@@ -342,9 +393,16 @@ export async function run(inputs: RunInputs, event: RunEvent, context: RunContex
     }
   }
 
-  if (failed.length > 0) {
+  if (stopped) {
     throw new ActionError(
-      `${failed.length} of ${ticketIds.length} ticket(s) could not be updated: ${failed.join(", ")}. See the errors above.`,
+      notUpdated.length > 0
+        ? `${stopped} ${notUpdated.length} of ${ticketIds.length} ticket(s) were not updated: ${notUpdated.join(", ")}.`
+        : stopped,
+    );
+  }
+  if (notUpdated.length > 0) {
+    throw new ActionError(
+      `${notUpdated.length} of ${ticketIds.length} ticket(s) could not be updated: ${notUpdated.join(", ")}. See the errors above.`,
     );
   }
 }

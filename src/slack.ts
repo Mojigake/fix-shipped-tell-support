@@ -31,11 +31,24 @@ export function validateSlackWebhook(url: string): string {
   return parsed.toString();
 }
 
+/** The characters Slack reads as markup, written so that Slack shows them. */
+function escapeText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * A link in Slack's own markup, `<address|text>`. The text cannot hold the
+ * characters that end the link, so such a text is shown without a link.
+ */
+function link(address: string, text: string): string {
+  return /[|<>]/.test(text) ? escapeText(text) : `<${address}|${text}>`;
+}
+
 function ticketLink(ticketId: string, subdomain: string): string {
   // A ticket number that starts with a zero would read as octal, so it keeps its "#".
   const label = ticketId.startsWith("0") ? `#${ticketId}` : ticketId;
   if (!subdomain) return label;
-  return `<https://${subdomain}.zendesk.com/agent/tickets/${ticketId}|${label}>`;
+  return link(`https://${subdomain}.zendesk.com/agent/tickets/${ticketId}`, label);
 }
 
 export interface SlackMessageParts {
@@ -47,17 +60,19 @@ export interface SlackMessageParts {
   alreadyNoted?: string[];
   /** Tickets this run could not update. */
   failed?: string[];
+  /** Tickets whose answer from Zendesk was lost. The note may or may not be on them. */
+  uncertain?: string[];
   /** Empty in a dry run without a subdomain; the tickets are then listed without links. */
   subdomain: string;
 }
 
 /** The message for one run: what shipped, and what became of each ticket. It names a ticket under one heading only. */
 export function buildSlackMessage(parts: SlackMessageParts): string {
-  const { change, repository, added, alreadyNoted, failed, subdomain } = parts;
+  const { change, repository, added, alreadyNoted, failed, uncertain, subdomain } = parts;
   const what =
     change.kind === "pull_request"
-      ? `Pull request <${change.link}|#${change.number}> merged`
-      : `Release <${change.link}|${change.tag}> published`;
+      ? `Pull request ${link(change.link, `#${change.number}`)} merged`
+      : `Release ${link(change.link, change.tag)} published`;
   const line = (heading: string, ticketIds: string[] | undefined): string[] =>
     ticketIds?.length
       ? [`${heading} ${ticketIds.map((ticketId) => ticketLink(ticketId, subdomain)).join(", ")}`]
@@ -68,6 +83,7 @@ export function buildSlackMessage(parts: SlackMessageParts): string {
     ...line("Internal note added to:", added),
     ...line("Already had the note:", alreadyNoted),
     ...line("Could not be updated:", failed),
+    ...line("May have the note, check:", uncertain),
   ].join("\n");
 }
 

@@ -38,11 +38,11 @@ export interface Zendesk {
   signIn(): Promise<void>;
   /** The ticket's comments, oldest first, over as many pages as Zendesk returns. */
   comments(ticketId: string): Promise<ZendeskComment[]>;
-  /** True when a comment on the ticket holds the sentence, or starts with the key. */
-  hasNote(ticketId: string, sentence: string, key: string): Promise<boolean>;
+  /** True when a comment on the ticket starts with the key. */
+  hasNote(ticketId: string, key: string): Promise<boolean>;
   /**
-   * Adds the internal note, unless the ticket already has one that starts with
-   * the key. When the answer to the write is lost, the ticket is read again
+   * Adds the internal note, unless the ticket already has a comment that starts
+   * with the key. When the answer to the write is lost, the ticket is read again
    * before the next try, so that a note is never added twice.
    */
   addNoteOnce(ticketId: string, key: string, text: string): Promise<NoteOutcome>;
@@ -55,8 +55,10 @@ const TICKET_ID = /^\d+$/;
 const MAX_COMMENT_PAGES = 100;
 /** Reading a ticket's comments and writing a note and a tag. */
 const OAUTH_SCOPE = "tickets:read tickets:write";
-/** Tries for a note whose answer was lost. The first try is followed by a read, so a lost answer cannot add a second note. */
+/** Tries for a note whose answer was lost. Each try after the first follows a new read of the ticket. */
 const NOTE_ATTEMPTS = 3;
+/** Waits before the ticket is read again after a lost answer, so that Zendesk has time to show the note. */
+const NOTE_RETRY_DELAYS_MS = [2000, 4000];
 
 export class ZendeskConfigError extends Error {
   constructor(message: string) {
@@ -84,8 +86,35 @@ export class ZendeskAuthError extends ZendeskError {
   }
 }
 
+/**
+ * True when Zendesk may have applied a write without its answer coming back:
+ * the connection failed, or Zendesk answered with a server error. Such a write
+ * is never simply repeated.
+ */
+export function answerWasLost(error: unknown): boolean {
+  if (error instanceof ZendeskAuthError) return false;
+  if (error instanceof TransportError) return true;
+  return error instanceof ZendeskError && (error.status ?? 0) >= 500;
+}
+
 function normalize(value: unknown): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+/** Cuts the markup out of an HTML comment with plain searches, so that a long comment costs little time. */
+function stripTags(html: string): string {
+  let words = "";
+  let from = 0;
+  let open = html.indexOf("<");
+  while (open !== -1) {
+    const close = html.indexOf(">", open);
+    // A "<" with no ">" after it is text, not markup.
+    if (close === -1) break;
+    words += `${html.slice(from, open)} `;
+    from = close + 1;
+    open = html.indexOf("<", from);
+  }
+  return words + html.slice(from);
 }
 
 const ENTITIES: Record<string, string> = {
@@ -100,9 +129,7 @@ const ENTITIES: Record<string, string> = {
 /** The words of an HTML comment, without its markup, so that a link cannot hide the sentence around it. */
 function wordsOf(html: string): string {
   return normalize(
-    html
-      .replace(/<[^>]*>/g, " ")
-      .replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, (entity) => ENTITIES[entity] ?? entity),
+    stripTags(html).replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, (entity) => ENTITIES[entity] ?? entity),
   );
 }
 
@@ -158,7 +185,7 @@ export function createZendesk(options: ZendeskOptions): Zendesk {
     );
     if (result.status < 200 || result.status >= 300) {
       throw new ZendeskAuthError(
-        `${answered(result)} when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret.`,
+        `${answered(result)} when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret, and that the OAuth client allows the scopes "tickets:read" and "tickets:write".`,
         result.status,
       );
     }
@@ -237,7 +264,7 @@ export function createZendesk(options: ZendeskOptions): Zendesk {
           `It has more comments than the action reads (${MAX_COMMENT_PAGES * 100}), so the action could not check for an existing note.`,
         );
       }
-      const result = await call(url);
+      const result = await call(url, {}, { retryTransportErrors: true });
       const list = (result.body as { comments?: unknown } | null)?.comments;
       if (Array.isArray(list)) {
         for (const entry of list as { body?: unknown; plain_body?: unknown }[]) {
@@ -256,22 +283,19 @@ export function createZendesk(options: ZendeskOptions): Zendesk {
     return found;
   }
 
-  async function hasNote(ticketId: string, sentence: string, key: string): Promise<boolean> {
-    const wanted = normalize(sentence);
-    // The sentence as it was written is looked for first. Its start without the link comes second,
-    // for the case that Zendesk shows the link in another way. A tag or a pull request number cannot
-    // be extended by a space and a bracket, so that start names one change only.
+  async function hasNote(ticketId: string, key: string): Promise<boolean> {
+    // A note of this action always starts with the key and a bracket, so a comment counts only when it
+    // starts that way. An agent's reply that quotes the wording does not count. A tag or a pull request
+    // number cannot be extended by a space and a bracket, so that start names one change only.
     const opening = `${normalize(key)} (`;
     const all = await comments(ticketId);
-    return all.some((comment) =>
-      [comment.plainBody, comment.words].some((text) => text.includes(wanted) || text.includes(opening)),
-    );
+    return all.some((comment) => [comment.plainBody, comment.words].some((text) => text.startsWith(opening)));
   }
 
   async function addNoteOnce(ticketId: string, key: string, text: string): Promise<NoteOutcome> {
     requireTicketId(ticketId);
     for (let attempt = 1; ; attempt += 1) {
-      if (await hasNote(ticketId, text, key)) return "already_noted";
+      if (await hasNote(ticketId, key)) return "already_noted";
       try {
         // A note is never sent twice on the word of a failed request alone: the answer may be lost after
         // Zendesk added it. A rate limit is retried inside the request, because a refused request was not applied.
@@ -285,12 +309,9 @@ export function createZendesk(options: ZendeskOptions): Zendesk {
         );
         return "added";
       } catch (error) {
-        const answerLost =
-          error instanceof TransportError ||
-          (error instanceof ZendeskError && !(error instanceof ZendeskAuthError) && (error.status ?? 0) >= 500);
-        if (!answerLost || attempt >= NOTE_ATTEMPTS) throw error;
-        // The ticket is read again before the next try.
-        await options.sleep(Math.min(1000 * attempt, 5000));
+        if (!answerWasLost(error) || attempt >= NOTE_ATTEMPTS) throw error;
+        // The ticket is read again before the next try, after a moment in which Zendesk can show the note.
+        await options.sleep(NOTE_RETRY_DELAYS_MS[Math.min(attempt - 1, NOTE_RETRY_DELAYS_MS.length - 1)]!);
       }
     }
   }

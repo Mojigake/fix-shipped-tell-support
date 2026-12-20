@@ -23,6 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Says whether this run can see the secrets, never what they are.
+      - name: Are the Zendesk secrets visible to this run?
+        run: echo "Zendesk secrets visible to this run: ${{ secrets.ZENDESK_CLIENT_ID != '' }}"
       - uses: ./
         with:
           dry_run: ${{ vars.LIVE_TEST != 'true' }}

@@ -319,14 +319,25 @@ function asRecord(value) {
 function text(value) {
     return typeof value === "string" ? value : "";
 }
-function comesFromAnotherRepository(pullRequest, repository) {
+/**
+ * Why GitHub gave a run for this pull request no secrets, or null when it may
+ * have. GitHub passes no secrets to the run of a pull request from a fork, nor
+ * to a run that Dependabot caused.
+ */
+function whyNoSecrets(pullRequest, repository) {
+    if (text(asRecord(pullRequest.user)?.login).toLowerCase() === "dependabot[bot]")
+        return "Dependabot";
     const head = asRecord(pullRequest.head);
-    const repo = head && asRecord(head.repo);
+    // Without a head this is not the event GitHub sends. The settings then get the blame, loudly.
+    if (!head)
+        return null;
+    const repo = asRecord(head.repo);
+    // The repository the changes came from is gone, which is what a deleted fork looks like.
     if (!repo)
-        return false;
+        return "a fork";
     // The name tells a fork apart even when the repository that runs the action is a fork itself.
     const name = text(repo.full_name);
-    return name ? name.toLowerCase() !== repository.toLowerCase() : repo.fork === true;
+    return name ? (name.toLowerCase() !== repository.toLowerCase() ? "a fork" : null) : repo.fork === true ? "a fork" : null;
 }
 /** Reads the event. The outcome says why there is nothing to do when the event is not a merged pull request or a published release. */
 function readEvent(event, repository) {
@@ -353,7 +364,7 @@ function readEvent(event, repository) {
                     { label: "body", text: text(pullRequest.body) },
                 ],
                 pullNumber: number,
-                fromFork: comesFromAnotherRepository(pullRequest, repository),
+                noSecretsBecause: whyNoSecrets(pullRequest, repository),
             },
         };
     }
@@ -376,7 +387,7 @@ function readEvent(event, repository) {
                     { label: "name", text: text(release.name) },
                     { label: "notes", text: text(release.body) },
                 ],
-                fromFork: false,
+                noSecretsBecause: null,
             },
         };
     }
@@ -385,11 +396,19 @@ function readEvent(event, repository) {
 function describe(message) {
     return message instanceof Error ? message.message : "The request did not complete.";
 }
-/** A refused sign-in would be refused for every ticket after it, so the run stops at the first one. */
-function stopIfSignInFailed(error) {
+/**
+ * Why the run must stop at this ticket, or null when the other tickets can
+ * still be tried. A sign-in that is refused will be refused for every ticket
+ * after it. So will a rate limit that outlasted the waiting.
+ */
+function reasonToStop(error) {
     if (error instanceof zendesk_1.ZendeskAuthError) {
-        throw new ActionError(`${describe(error)} No further ticket was tried.`);
+        return `${describe(error)} No further ticket was tried.`;
     }
+    if (error instanceof zendesk_1.ZendeskError && error.status === 429) {
+        return "Zendesk answered 429 again after the action waited as it was asked. No further ticket was tried. Run the job again later.";
+    }
+    return null;
 }
 /** One complete way of signing in, or null. The OAuth client is used when both are given, because it is the one that lasts. */
 function completeSignIn(inputs) {
@@ -438,9 +457,9 @@ async function run(inputs, event, context) {
     const { change } = data;
     log.info(`Reading ${(0, notes_1.describeChange)(change)} in ${context.repository} for ticket references.`);
     const pattern = (0, tickets_1.compileTicketPattern)(inputs.ticketPattern);
-    // GitHub gives a run for a pull request from a fork no secrets. There is then no way to sign in, which is not a mistake in the settings.
-    if (data.fromFork && !inputs.dryRun && !completeSignIn(inputs)) {
-        log.warn("This pull request comes from a fork. GitHub passes no secrets to such a run, so there is no way to sign in to Zendesk. Nothing was added.");
+    // A run without secrets has no way to sign in. That is how GitHub works, not a mistake in the settings.
+    if (data.noSecretsBecause && !inputs.dryRun && !completeSignIn(inputs)) {
+        log.warn(`This pull request comes from ${data.noSecretsBecause}, so GitHub passed no secrets to this run. There is no way to sign in to Zendesk. Nothing was added.`);
         context.setOutput("tickets", "");
         return;
     }
@@ -477,11 +496,17 @@ async function run(inputs, event, context) {
     const note = (0, notes_1.noteText)(change);
     const key = (0, notes_1.noteKey)(change);
     const tag = inputs.tag.trim();
+    const thing = change.kind === "pull_request" ? "pull request" : "release";
     const added = [];
     const alreadyNoted = [];
+    /** Tickets Zendesk refused to update. */
     const failed = [];
-    const thing = change.kind === "pull_request" ? "pull request" : "release";
+    /** Tickets whose answer from Zendesk was lost. The note may or may not be on them. */
+    const uncertain = [];
+    /** Set when the run must stop, with the reason. The tickets after it are then not tried. */
+    let stopped = null;
     if (zendesk) {
+        // A refused sign-in is the same for every ticket, so it is found once, before any ticket is read.
         try {
             await zendesk.signIn();
         }
@@ -490,9 +515,14 @@ async function run(inputs, event, context) {
         }
     }
     for (const ticketId of ticketIds) {
+        if (stopped) {
+            log.error(`Ticket ${ticketId}: not tried, because the run stopped at an earlier ticket.`);
+            continue;
+        }
         if (!zendesk) {
             const withTag = tag ? ` and the tag "${tag}"` : "";
             log.info(`[dry run] Ticket ${ticketId} would get the internal note "${note}"${withTag}.`);
+            added.push(ticketId);
             continue;
         }
         let result;
@@ -500,9 +530,18 @@ async function run(inputs, event, context) {
             result = await zendesk.addNoteOnce(ticketId, key, note);
         }
         catch (error) {
-            stopIfSignInFailed(error);
-            failed.push(ticketId);
-            log.error(`Ticket ${ticketId}: ${describe(error)} The note was not added.`);
+            stopped = reasonToStop(error);
+            if (stopped) {
+                log.error(`Ticket ${ticketId}: ${describe(error)} It was not updated.`);
+            }
+            else if ((0, zendesk_1.answerWasLost)(error)) {
+                uncertain.push(ticketId);
+                log.error(`Ticket ${ticketId}: ${describe(error)} The answer was lost, so the note may or may not be on the ticket. Run the job again to check; it adds nothing twice.`);
+            }
+            else {
+                failed.push(ticketId);
+                log.error(`Ticket ${ticketId}: ${describe(error)} The note was not added.`);
+            }
             continue;
         }
         if (result === "already_noted") {
@@ -521,10 +560,20 @@ async function run(inputs, event, context) {
             log.info(`Ticket ${ticketId}: tag "${tag}" is on the ticket.`);
         }
         catch (error) {
-            stopIfSignInFailed(error);
-            log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
+            stopped = reasonToStop(error);
+            if (stopped) {
+                log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
+            }
+            else if ((0, zendesk_1.answerWasLost)(error)) {
+                log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not confirmed. Running the job again adds it if it is missing.`);
+            }
+            else {
+                log.warn(`Ticket ${ticketId}: ${describe(error)} The tag "${tag}" was not added.`);
+            }
         }
     }
+    // What is left to tell: Slack hears of every ticket that was not settled in this run, also when the run stops here.
+    const notUpdated = ticketIds.filter((ticketId) => !added.includes(ticketId) && !alreadyNoted.includes(ticketId));
     if (slackWebhook) {
         const subdomain = zendesk ? zendesk.subdomain : inputs.zendeskSubdomain.trim().toLowerCase();
         const message = (0, slack_1.buildSlackMessage)({
@@ -532,7 +581,8 @@ async function run(inputs, event, context) {
             repository: context.repository,
             added: inputs.dryRun ? ticketIds : added,
             alreadyNoted: inputs.dryRun ? [] : alreadyNoted,
-            failed,
+            failed: inputs.dryRun ? [] : notUpdated.filter((ticketId) => !uncertain.includes(ticketId)),
+            uncertain,
             subdomain,
         });
         if (inputs.dryRun) {
@@ -550,8 +600,13 @@ async function run(inputs, event, context) {
             }
         }
     }
-    if (failed.length > 0) {
-        throw new ActionError(`${failed.length} of ${ticketIds.length} ticket(s) could not be updated: ${failed.join(", ")}. See the errors above.`);
+    if (stopped) {
+        throw new ActionError(notUpdated.length > 0
+            ? `${stopped} ${notUpdated.length} of ${ticketIds.length} ticket(s) were not updated: ${notUpdated.join(", ")}.`
+            : stopped);
+    }
+    if (notUpdated.length > 0) {
+        throw new ActionError(`${notUpdated.length} of ${ticketIds.length} ticket(s) could not be updated: ${notUpdated.join(", ")}. See the errors above.`);
     }
 }
 
@@ -598,19 +653,30 @@ function validateSlackWebhook(url) {
     }
     return parsed.toString();
 }
+/** The characters Slack reads as markup, written so that Slack shows them. */
+function escapeText(text) {
+    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+/**
+ * A link in Slack's own markup, `<address|text>`. The text cannot hold the
+ * characters that end the link, so such a text is shown without a link.
+ */
+function link(address, text) {
+    return /[|<>]/.test(text) ? escapeText(text) : `<${address}|${text}>`;
+}
 function ticketLink(ticketId, subdomain) {
     // A ticket number that starts with a zero would read as octal, so it keeps its "#".
     const label = ticketId.startsWith("0") ? `#${ticketId}` : ticketId;
     if (!subdomain)
         return label;
-    return `<https://${subdomain}.zendesk.com/agent/tickets/${ticketId}|${label}>`;
+    return link(`https://${subdomain}.zendesk.com/agent/tickets/${ticketId}`, label);
 }
 /** The message for one run: what shipped, and what became of each ticket. It names a ticket under one heading only. */
 function buildSlackMessage(parts) {
-    const { change, repository, added, alreadyNoted, failed, subdomain } = parts;
+    const { change, repository, added, alreadyNoted, failed, uncertain, subdomain } = parts;
     const what = change.kind === "pull_request"
-        ? `Pull request <${change.link}|#${change.number}> merged`
-        : `Release <${change.link}|${change.tag}> published`;
+        ? `Pull request ${link(change.link, `#${change.number}`)} merged`
+        : `Release ${link(change.link, change.tag)} published`;
     const line = (heading, ticketIds) => ticketIds?.length
         ? [`${heading} ${ticketIds.map((ticketId) => ticketLink(ticketId, subdomain)).join(", ")}`]
         : [];
@@ -620,6 +686,7 @@ function buildSlackMessage(parts) {
         ...line("Internal note added to:", added),
         ...line("Already had the note:", alreadyNoted),
         ...line("Could not be updated:", failed),
+        ...line("May have the note, check:", uncertain),
     ].join("\n");
 }
 /** Posts the message. Resolves when Slack accepts it, throws otherwise. */
@@ -705,6 +772,7 @@ function findTicketIds(texts, pattern) {
 /** The Zendesk calls the action makes. Every comment it writes is an internal note. */
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.TransportError = exports.ZendeskAuthError = exports.ZendeskError = exports.ZendeskConfigError = void 0;
+exports.answerWasLost = answerWasLost;
 exports.createZendesk = createZendesk;
 const http_1 = __nccwpck_require__(5978);
 Object.defineProperty(exports, "TransportError", ({ enumerable: true, get: function () { return http_1.TransportError; } }));
@@ -713,8 +781,10 @@ const TICKET_ID = /^\d+$/;
 const MAX_COMMENT_PAGES = 100;
 /** Reading a ticket's comments and writing a note and a tag. */
 const OAUTH_SCOPE = "tickets:read tickets:write";
-/** Tries for a note whose answer was lost. The first try is followed by a read, so a lost answer cannot add a second note. */
+/** Tries for a note whose answer was lost. Each try after the first follows a new read of the ticket. */
 const NOTE_ATTEMPTS = 3;
+/** Waits before the ticket is read again after a lost answer, so that Zendesk has time to show the note. */
+const NOTE_RETRY_DELAYS_MS = [2000, 4000];
 class ZendeskConfigError extends Error {
     constructor(message) {
         super(message);
@@ -740,8 +810,36 @@ class ZendeskAuthError extends ZendeskError {
     }
 }
 exports.ZendeskAuthError = ZendeskAuthError;
+/**
+ * True when Zendesk may have applied a write without its answer coming back:
+ * the connection failed, or Zendesk answered with a server error. Such a write
+ * is never simply repeated.
+ */
+function answerWasLost(error) {
+    if (error instanceof ZendeskAuthError)
+        return false;
+    if (error instanceof http_1.TransportError)
+        return true;
+    return error instanceof ZendeskError && (error.status ?? 0) >= 500;
+}
 function normalize(value) {
     return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+/** Cuts the markup out of an HTML comment with plain searches, so that a long comment costs little time. */
+function stripTags(html) {
+    let words = "";
+    let from = 0;
+    let open = html.indexOf("<");
+    while (open !== -1) {
+        const close = html.indexOf(">", open);
+        // A "<" with no ">" after it is text, not markup.
+        if (close === -1)
+            break;
+        words += `${html.slice(from, open)} `;
+        from = close + 1;
+        open = html.indexOf("<", from);
+    }
+    return words + html.slice(from);
 }
 const ENTITIES = {
     "&amp;": "&",
@@ -753,9 +851,7 @@ const ENTITIES = {
 };
 /** The words of an HTML comment, without its markup, so that a link cannot hide the sentence around it. */
 function wordsOf(html) {
-    return normalize(html
-        .replace(/<[^>]*>/g, " ")
-        .replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, (entity) => ENTITIES[entity] ?? entity));
+    return normalize(stripTags(html).replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, (entity) => ENTITIES[entity] ?? entity));
 }
 /** Zendesk's error code, when it sent a plain one, such as "Unauthorized" or "invalid_client". */
 function errorCode(body) {
@@ -799,7 +895,7 @@ function createZendesk(options) {
         // Asking twice is harmless: Zendesk then gives out a second token.
         { fetchImpl: options.fetchImpl, sleep: options.sleep, retryTransportErrors: true });
         if (result.status < 200 || result.status >= 300) {
-            throw new ZendeskAuthError(`${answered(result)} when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret.`, result.status);
+            throw new ZendeskAuthError(`${answered(result)} when asked for an access token. Check zendesk_subdomain, zendesk_client_id and zendesk_client_secret, and that the OAuth client allows the scopes "tickets:read" and "tickets:write".`, result.status);
         }
         const accessToken = result.body?.access_token;
         if (typeof accessToken !== "string" || !accessToken) {
@@ -858,7 +954,7 @@ function createZendesk(options) {
                 // The newest comments, where this action's note would be, are the ones not read.
                 throw new ZendeskError(`It has more comments than the action reads (${MAX_COMMENT_PAGES * 100}), so the action could not check for an existing note.`);
             }
-            const result = await call(url);
+            const result = await call(url, {}, { retryTransportErrors: true });
             const list = result.body?.comments;
             if (Array.isArray(list)) {
                 for (const entry of list) {
@@ -876,19 +972,18 @@ function createZendesk(options) {
         }
         return found;
     }
-    async function hasNote(ticketId, sentence, key) {
-        const wanted = normalize(sentence);
-        // The sentence as it was written is looked for first. Its start without the link comes second,
-        // for the case that Zendesk shows the link in another way. A tag or a pull request number cannot
-        // be extended by a space and a bracket, so that start names one change only.
+    async function hasNote(ticketId, key) {
+        // A note of this action always starts with the key and a bracket, so a comment counts only when it
+        // starts that way. An agent's reply that quotes the wording does not count. A tag or a pull request
+        // number cannot be extended by a space and a bracket, so that start names one change only.
         const opening = `${normalize(key)} (`;
         const all = await comments(ticketId);
-        return all.some((comment) => [comment.plainBody, comment.words].some((text) => text.includes(wanted) || text.includes(opening)));
+        return all.some((comment) => [comment.plainBody, comment.words].some((text) => text.startsWith(opening)));
     }
     async function addNoteOnce(ticketId, key, text) {
         requireTicketId(ticketId);
         for (let attempt = 1;; attempt += 1) {
-            if (await hasNote(ticketId, text, key))
+            if (await hasNote(ticketId, key))
                 return "already_noted";
             try {
                 // A note is never sent twice on the word of a failed request alone: the answer may be lost after
@@ -900,12 +995,10 @@ function createZendesk(options) {
                 return "added";
             }
             catch (error) {
-                const answerLost = error instanceof http_1.TransportError ||
-                    (error instanceof ZendeskError && !(error instanceof ZendeskAuthError) && (error.status ?? 0) >= 500);
-                if (!answerLost || attempt >= NOTE_ATTEMPTS)
+                if (!answerWasLost(error) || attempt >= NOTE_ATTEMPTS)
                     throw error;
-                // The ticket is read again before the next try.
-                await options.sleep(Math.min(1000 * attempt, 5000));
+                // The ticket is read again before the next try, after a moment in which Zendesk can show the note.
+                await options.sleep(NOTE_RETRY_DELAYS_MS[Math.min(attempt - 1, NOTE_RETRY_DELAYS_MS.length - 1)]);
             }
         }
     }

@@ -114,7 +114,7 @@ A real run needs the subdomain and one complete way of signing in. If either is 
 
 ## Re-running is safe
 
-Before writing to a ticket, the action reads the ticket's comments. If one already starts with `Fix merged in acme/api#123` for this pull request, or `Fix released in v1.2.0` for this release, the ticket is left alone. So you can re-run a failed job without leaving duplicate notes. A release always gets its own note, because "merged" and "released" are different news.
+Before writing to a ticket, the action reads the ticket's comments. If one already starts with `Fix merged in acme/api#123 (…)` for this pull request, or `Fix released in v1.2.0 (…)` for this release, the ticket is left alone and only its tag is added, if it is missing. So you can re-run a failed job without leaving duplicate notes. A release always gets its own note, because "merged" and "released" are different news.
 
 A re-run reads the same pull request title and body as the first run, because GitHub keeps the event from the moment of the merge. It adds notes only for tickets it could not add the first time.
 
@@ -128,13 +128,14 @@ Pull request #123 merged.
 Internal note added to: 101, 103
 Already had the note: 102
 Could not be updated: 104
+May have the note, check: 105
 ```
 
-The last two lines appear only when they apply. Each ticket number links to the ticket, and the pull request or release links to GitHub. A run that finds no tickets posts nothing. The address must be an `https` incoming webhook on `hooks.slack.com`.
+The last three lines appear only when they apply. The last one is for a ticket whose answer from Zendesk was lost. Each ticket number links to the ticket, and the pull request or release links to GitHub. A run that finds no tickets posts nothing. The address must be an `https` incoming webhook on `hooks.slack.com`.
 
 ## If nothing happens
 
-- **The pull request came from a fork.** GitHub gives such a run no secrets, so the action ends with a warning and adds nothing. A dry run works there.
+- **The pull request came from a fork, or Dependabot opened it.** GitHub gives such a run no secrets, so the action ends with a warning and adds nothing. A dry run works there.
 - **A workflow published the release.** An event caused by the default `GITHUB_TOKEN` does not start another workflow. Publish the release yourself, or with a token that is not the default one, or add the action as a step of the workflow that creates the release.
 - **`dry_run` is on.** The run's log shows the notes it would have added.
 
@@ -142,9 +143,9 @@ The last two lines appear only when they apply. Each ticket number links to the 
 
 - **Write a public reply.** Every note is sent as internal. There is no input that can change that.
 - **Log credentials or ticket contents.** The client secret, the token and the webhook address are masked in the log. The log names ticket numbers and the text of the note it added, and nothing else from the ticket. The pull request's text and commit messages are read and not logged.
-- **Change a ticket's status.** The action sends Zendesk nothing but the internal comment and the tag. A status change you see after a note is Zendesk's own rule for new comments, not something the action asked for.
+- **Ask Zendesk to change a ticket's status.** The action sends nothing but the internal comment and the tag. What Zendesk then does with a solved or closed ticket is its own rule for a new comment.
 - **Tag a closed ticket.** Zendesk's tag endpoints do not change the tags of a closed ticket. The note is still attempted, and the run reports what Zendesk did.
-- **Run for a pull request from a fork.** GitHub passes no secrets to those runs, so the action adds nothing and says why in its log. Keep the workflow on `pull_request`, not on `pull_request_target`: with that event GitHub does pass secrets to runs from forks, and a stranger's pull request title could then put a note on your tickets.
+- **Run for a pull request from a fork.** GitHub passes no secrets to those runs, and to no run Dependabot caused, so the action adds nothing and says why in its log. Keep the workflow on `pull_request`, not on `pull_request_target`: with that event GitHub does pass secrets to runs from forks, and a stranger's pull request title could then put a note on your tickets.
 
 ## Development
 
